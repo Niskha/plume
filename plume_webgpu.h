@@ -149,6 +149,11 @@
 namespace plume {
     static const uint32_t PushConstantsGroup = 3;
     static const uint32_t PushConstantsBinding = 999;
+
+    // Root descriptors (D3D12's, which plume's other backends ignore) are one bind group: the group is their register
+    // space, each one's binding its register, bound at a dynamic offset. The bytes each binds from its offset.
+    static const uint32_t MaxRootDescriptors = 8;
+    static const uint32_t RootDescriptorBindingSize = 65536;
     static const size_t BindGroupCacheSize = 4096;
 
     struct WebGPUBuffer;
@@ -399,6 +404,13 @@ namespace plume {
         // Each set's bindings, which a compute pipeline predicts its layout from. Left empty if a set is boundless.
         std::vector<std::vector<WebGPUSetBinding>> setBindings;
 
+        // Root descriptors and the group they take (rootGroup, none if there are none), in place of the descriptor set
+        // at that index if there is one.
+        std::vector<RenderRootDescriptorDesc> rootDescriptors;
+        uint32_t rootGroup = UINT32_MAX;
+        WGPUBindGroupLayout rootLayout = nullptr;
+        std::string rootLayoutKey;
+
         // The WebGPU layouts draws with it have resolved to since the last new binding stage (bindingStagesRevision).
         mutable std::vector<WGPUPipelineLayout> resolvedLayouts;
         mutable uint64_t resolvedRevision = 0;
@@ -554,6 +566,7 @@ namespace plume {
         struct BindState {
             const WebGPUPipelineLayout *layout = nullptr;
             WebGPUDescriptorSet *descriptorSets[MaxDescriptorSets] = {};
+            RenderBufferReference rootDescriptors[MaxRootDescriptors] = {};
             std::vector<uint8_t> pushConstants;
             bool pushConstantsDirty = false;
             ResolvedBindings resolved;
@@ -660,6 +673,7 @@ namespace plume {
         void setPushConstants(BindState &state, uint32_t rangeIndex, const void *data, uint32_t offset, uint32_t size);
         WGPUPipelineLayout resolveBindings(BindState &state, bool drawWith = true);
         void bindGroups(BindState &state, WGPURenderPassEncoder renderPass, WGPUComputePassEncoder computePass);
+        WGPUBindGroup rootBindGroup(const BindState &state, std::vector<uint32_t> &offsets);
     };
 
     struct WebGPUCommandQueue : RenderCommandQueue {
@@ -714,6 +728,8 @@ namespace plume {
         uint32_t destroyedBufferBindings = 0;
         WGPUBindGroupLayoutEntry pushConstantsEntry = {};
         WGPUBindGroupLayout pushConstantsLayout = nullptr;
+        // Bound where a layout's root descriptor has had no buffer set: uniform and storage, RootDescriptorBindingSize.
+        WGPUBuffer rootFallbackBuffer = nullptr;
         std::unordered_map<std::string, WGPUBindGroupLayout> bindGroupLayouts;
         std::unordered_map<std::string, std::pair<WGPUBindGroup, std::list<std::string>::iterator>> bindGroups;
         std::list<std::string> bindGroupUses;

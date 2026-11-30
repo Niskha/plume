@@ -92,6 +92,22 @@ struct PushConstants { color: vec4f }
 }
 )";
 
+static const char RootDescriptorsShader[] = R"(
+struct Block { color: vec4f }
+@group(0) @binding(0) var<uniform> a: Block;
+@group(0) @binding(1) var<uniform> b: Block;
+@group(0) @binding(2) var<storage, read_write> counter: array<atomic<u32>>;
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
+    let corners = array(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+    let c = corners[v];
+    return vec4f(f32(i) * 0.5 - 1.0 + c.x * 0.5, c.y * 2.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f {
+    atomicAdd(&counter[0], 1u);
+    return a.color + b.color;
+}
+)";
+
 static uint32_t passed = 0;
 static uint32_t checked = 0;
 
@@ -416,6 +432,85 @@ static void checkReBlueFormats(Context &ctx) {
     readback->unmap();
 }
 
+// Root descriptors, which re:Blue binds its constant buffers and a counter with: two constant buffers and a storage
+// buffer in group 0 (their register space), set to other offsets of one buffer for each of four draws in one pass,
+// each into the quarter of the target its first instance picks. The quarters come out red, green, magenta and cyan,
+// the sum of the two blocks each draw was given, and every fragment counted once through the storage buffer.
+static void checkRootDescriptors(Context &ctx) {
+    const uint32_t Size = 64;
+    auto color = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, RenderFormat::R8G8B8A8_UNORM));
+    const RenderTexture *colorTargets[] = { color.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(colorTargets, 1));
+    const RenderRootDescriptorDesc rootDescs[] = {
+        RenderRootDescriptorDesc(0, 0, RenderRootDescriptorType::CONSTANT_BUFFER),
+        RenderRootDescriptorDesc(1, 0, RenderRootDescriptorType::CONSTANT_BUFFER),
+        RenderRootDescriptorDesc(2, 0, RenderRootDescriptorType::UNORDERED_ACCESS)
+    };
+    RenderPipelineLayoutDesc layoutDesc;
+    layoutDesc.rootDescriptorDescs = rootDescs;
+    layoutDesc.rootDescriptorDescsCount = 3;
+    auto layout = ctx.device->createPipelineLayout(layoutDesc);
+    auto vertexShader = ctx.device->createShader(RootDescriptorsShader, strlen(RootDescriptorsShader), "vs", RenderShaderFormat::WGSL);
+    auto pixelShader = ctx.device->createShader(RootDescriptorsShader, strlen(RootDescriptorsShader), "fs", RenderShaderFormat::WGSL);
+    RenderGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.pipelineLayout = layout.get();
+    pipelineDesc.vertexShader = vertexShader.get();
+    pipelineDesc.pixelShader = pixelShader.get();
+    pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+    pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    pipelineDesc.renderTargetCount = 1;
+    auto pipeline = ctx.device->createGraphicsPipeline(pipelineDesc);
+
+    // Blocks 256 bytes apart: red, green, nothing, blue.
+    auto constants = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(4096, RenderBufferFlag::CONSTANT));
+    float *blocks = static_cast<float *>(constants->map());
+    memset(blocks, 0, 4096);
+    const float colors[4][4] = { { 1.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } };
+    for (uint32_t i = 0; i < 4; i++) {
+        memcpy(blocks + i * 64, colors[i], sizeof(colors[i]));
+    }
+
+    constants->unmap();
+    auto zeros = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(256));
+    memset(zeros->map(), 0, 256);
+    zeros->unmap();
+    auto counter = ctx.device->createBuffer(RenderBufferDesc::DefaultBuffer(256, RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS));
+    auto colorReadback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+    auto counterReadback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(256));
+
+    const uint64_t firstOffsets[4] = { 0, 256, 0, 256 };
+    const uint64_t secondOffsets[4] = { 512, 512, 768, 768 };
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(counter.get(), zeros.get(), 256);
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(pipeline.get());
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->setGraphicsRootDescriptor(RenderBufferReference(counter.get()), 2);
+    for (uint32_t i = 0; i < 4; i++) {
+        ctx.commandList->setGraphicsRootDescriptor(RenderBufferReference(constants.get(), firstOffsets[i]), 0);
+        ctx.commandList->setGraphicsRootDescriptor(RenderBufferReference(constants.get(), secondOffsets[i]), 1);
+        ctx.commandList->drawInstanced(6, 1, 0, i);
+    }
+
+    ctx.commandList->setFramebuffer(nullptr);
+    ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(colorReadback.get(), RenderFormat::R8G8B8A8_UNORM, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(color.get()));
+    ctx.commandList->copyBufferRegion(counterReadback.get(), counter.get(), 256);
+    ctx.execute();
+
+    const uint32_t *pixels = static_cast<const uint32_t *>(colorReadback->map());
+    const uint32_t row = (Size / 2) * Size;
+    const uint32_t quarters[4] = { pixels[row + 8], pixels[row + 24], pixels[row + 40], pixels[row + 56] };
+    const uint32_t counted = static_cast<const uint32_t *>(counterReadback->map())[0];
+    const uint32_t Red = 0xFF0000FF, Green = 0xFF00FF00, Magenta = 0xFFFF00FF, Cyan = 0xFFFFFF00;
+    char detail[160];
+    snprintf(detail, sizeof(detail), "quarters %08X %08X %08X %08X, %u fragments counted", quarters[0], quarters[1], quarters[2], quarters[3], counted);
+    check((quarters[0] == Red) && (quarters[1] == Green) && (quarters[2] == Magenta) && (quarters[3] == Cyan) && (counted == Size * Size), "root descriptors: constant buffers at four offsets and a storage buffer", detail);
+    colorReadback->unmap();
+    counterReadback->unmap();
+}
+
 // Kept, since unconfiguring the canvas when it goes would clear it.
 static std::unique_ptr<RenderSwapChain> swapChain;
 
@@ -480,6 +575,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkStorageTexture(ctx);
     checkRectangleClears(ctx);
     checkReBlueFormats(ctx);
+    checkRootDescriptors(ctx);
     checkPresent(ctx);
     printf("plume WebGPU checks: %u of %u passed\n", passed, checked);
 }

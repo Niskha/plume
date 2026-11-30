@@ -1834,8 +1834,41 @@ namespace plume {
         descriptorSetCount = desc.descriptorSetDescsCount;
         pushConstantRanges.assign(desc.pushConstantRanges, desc.pushConstantRanges + desc.pushConstantRangesCount);
 
-        if (desc.rootDescriptorDescsCount > 0) {
-            PLUME_WEBGPU_UNSUPPORTED("root descriptors are ignored");
+        rootDescriptors.assign(desc.rootDescriptorDescs, desc.rootDescriptorDescs + desc.rootDescriptorDescsCount);
+        assert((rootDescriptors.size() <= MaxRootDescriptors) && "Too many root descriptors.");
+        if (!rootDescriptors.empty()) {
+            rootGroup = rootDescriptors[0].registerSpace;
+            assert((rootGroup < MaxDescriptorSets) && (rootGroup != PushConstantsGroup) && "Root descriptors take the group of their register space, which can't be 3 (push constants).");
+            std::vector<WGPUBindGroupLayoutEntry> entries;
+            rootLayoutKey = "root;";
+            for (const RenderRootDescriptorDesc &rootDesc : rootDescriptors) {
+                assert((rootDesc.registerSpace == rootGroup) && "Root descriptors share one register space, their bind group.");
+                WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+                entry.binding = rootDesc.shaderRegister;
+                entry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
+                switch (rootDesc.type) {
+                case RenderRootDescriptorType::CONSTANT_BUFFER:
+                    entry.buffer.type = WGPUBufferBindingType_Uniform;
+                    break;
+                case RenderRootDescriptorType::SHADER_RESOURCE:
+                    entry.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+                    break;
+                case RenderRootDescriptorType::UNORDERED_ACCESS:
+                    // Core WebGPU has no writable storage in vertex shaders, so the vertex stage doesn't see it.
+                    entry.buffer.type = WGPUBufferBindingType_Storage;
+                    entry.visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
+                    break;
+                default:
+                    assert(false && "Unknown root descriptor type.");
+                    break;
+                }
+
+                entry.buffer.hasDynamicOffset = true;
+                entries.emplace_back(entry);
+                appendKey(rootLayoutKey, 'r', uint32_t(entry.binding), int32_t(entry.buffer.type));
+            }
+
+            rootLayout = device->getBindGroupLayout(rootLayoutKey, entries);
         }
 
         for (const RenderPushConstantRange &range : pushConstantRanges) {
@@ -2664,7 +2697,10 @@ namespace plume {
         for (uint32_t i = 0; i < state.layout->descriptorSetCount; i++) {
             WebGPUDescriptorSet *descriptorSet = state.descriptorSets[i];
             const bool sharesPushConstants = pushConstants && (i == PushConstantsGroup);
-            if (descriptorSet != nullptr) {
+            if (i == state.layout->rootGroup) {
+                layouts.emplace_back(state.layout->rootLayout);
+            }
+            else if (descriptorSet != nullptr) {
                 descriptorSet->update();
                 layouts.emplace_back(sharesPushConstants ? descriptorSet->getLayoutWithPushConstants() : descriptorSet->layout);
             }
@@ -2673,7 +2709,16 @@ namespace plume {
             }
         }
 
-        if (pushConstants && (state.layout->descriptorSetCount <= PushConstantsGroup)) {
+        // A root group past the descriptor sets (and not in group 3, which push constants take).
+        if ((state.layout->rootGroup != UINT32_MAX) && (state.layout->rootGroup >= layouts.size())) {
+            while (layouts.size() < state.layout->rootGroup) {
+                layouts.emplace_back(((layouts.size() == PushConstantsGroup) && pushConstants) ? device->pushConstantsLayout : device->emptyLayout);
+            }
+
+            layouts.emplace_back(state.layout->rootLayout);
+        }
+
+        if (pushConstants && (layouts.size() <= PushConstantsGroup)) {
             while (layouts.size() < PushConstantsGroup) {
                 layouts.emplace_back(device->emptyLayout);
             }
@@ -2748,8 +2793,9 @@ namespace plume {
 
         // An unbound set still needs a group in its slot. Group 3 is bound with the push constants, if there are any.
         const uint32_t pushConstantsSize = state.layout->pushConstantsSize;
+        const uint32_t rootGroup = state.layout->rootGroup;
         for (uint32_t i = 0; i < state.layout->descriptorSetCount; i++) {
-            if ((pushConstantsSize > 0) && (i == PushConstantsGroup)) {
+            if (((pushConstantsSize > 0) && (i == PushConstantsGroup)) || (i == rootGroup)) {
                 continue;
             }
 
@@ -2757,12 +2803,27 @@ namespace plume {
             setBindGroup(i, (descriptorSet != nullptr) ? descriptorSet->bindGroup : device->emptyBindGroup, 0, nullptr);
         }
 
+        if (rootGroup != UINT32_MAX) {
+            for (uint32_t i = state.layout->descriptorSetCount; i < rootGroup; i++) {
+                if ((pushConstantsSize == 0) || (i != PushConstantsGroup)) {
+                    setBindGroup(i, device->emptyBindGroup, 0, nullptr);
+                }
+            }
+
+            static thread_local std::vector<uint32_t> rootOffsets;
+            WGPUBindGroup rootGroupBinding = rootBindGroup(state, rootOffsets);
+            setBindGroup(rootGroup, rootGroupBinding, uint32_t(rootOffsets.size()), rootOffsets.data());
+            wgpuBindGroupRelease(rootGroupBinding);
+        }
+
         if (pushConstantsSize == 0) {
             return;
         }
 
         for (uint32_t i = state.layout->descriptorSetCount; i < PushConstantsGroup; i++) {
-            setBindGroup(i, device->emptyBindGroup, 0, nullptr);
+            if (i != rootGroup) {
+                setBindGroup(i, device->emptyBindGroup, 0, nullptr);
+            }
         }
 
         // The binding's size is part of the bind group, so a chunk keeps one group per block size.
@@ -3092,7 +3153,64 @@ namespace plume {
     }
 
     void WebGPUCommandList::setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) {
-        assert(false && "Root descriptors are D3D12 only.");
+        assert(rootDescriptorIndex < MaxRootDescriptors);
+        graphics.rootDescriptors[rootDescriptorIndex] = bufferReference;
+    }
+
+    // The root group's bind group for the buffers the root descriptors are set to, with a reference for the caller, and
+    // their offsets in the order of the layout's entries (WebGPU's dynamic offsets go by binding number, so they are
+    // sorted by register). Each binds RootDescriptorBindingSize bytes, or what the buffer has from 0 if less, and its
+    // offset is dynamic, so a group is made once per set of buffers and not per offset. Keyed by the buffers' serials:
+    // a later buffer at a destroyed one's address must not find its group.
+    WGPUBindGroup WebGPUCommandList::rootBindGroup(const BindState &state, std::vector<uint32_t> &offsets) {
+        const WebGPUPipelineLayout *layout = state.layout;
+        static thread_local std::vector<uint32_t> order;
+        order.resize(layout->rootDescriptors.size());
+        for (uint32_t i = 0; i < order.size(); i++) {
+            order[i] = i;
+        }
+
+        std::sort(order.begin(), order.end(), [layout](uint32_t a, uint32_t b) { return layout->rootDescriptors[a].shaderRegister < layout->rootDescriptors[b].shaderRegister; });
+
+        static thread_local std::vector<WGPUBindGroupEntry> entries;
+        static thread_local std::string key;
+        entries.clear();
+        offsets.clear();
+        key.assign(layout->rootLayoutKey);
+        for (uint32_t i : order) {
+            const RenderBufferReference &reference = state.rootDescriptors[i];
+            const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(reference.ref);
+            WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+            entry.binding = layout->rootDescriptors[i].shaderRegister;
+            uint64_t offset = 0;
+            if ((buffer != nullptr) && (buffer->buffer != nullptr)) {
+                // A dynamic offset is a multiple of 256 (minUniformBufferOffsetAlignment and its storage twin), which
+                // what D3D12 asks of a root CBV's address already.
+                assert(((reference.offset % 256) == 0) && "A root descriptor's offset must be a multiple of 256.");
+                const uint64_t size = std::min<uint64_t>(RootDescriptorBindingSize, buffer->size);
+                entry.buffer = buffer->buffer;
+                entry.size = size & ~uint64_t(15);
+                // The binding's window can't run past the buffer's end, so near it the window starts earlier.
+                offset = std::min<uint64_t>(reference.offset, buffer->size - entry.size);
+                if (offset != reference.offset) {
+                    offset = 0;
+                    entry.offset = reference.offset;
+                    entry.size = std::min<uint64_t>(entry.size, buffer->size - reference.offset) & ~uint64_t(15);
+                }
+
+                appendKey(key, 'b', uint64_t(buffer->handleSerial), uint64_t(entry.offset), uint64_t(entry.size));
+            }
+            else {
+                entry.buffer = device->rootFallbackBuffer;
+                entry.size = RootDescriptorBindingSize;
+                appendKey(key, 'n', uint32_t(entry.binding));
+            }
+
+            entries.emplace_back(entry);
+            offsets.emplace_back(uint32_t(offset));
+        }
+
+        return device->getBindGroup(key, layout->rootLayout, entries);
     }
 
     void WebGPUCommandList::setRaytracingPipelineLayout(const RenderPipelineLayout *pipelineLayout) {
@@ -3550,6 +3668,11 @@ namespace plume {
         pushConstantsEntry.buffer.type = WGPUBufferBindingType_Uniform;
         pushConstantsEntry.buffer.hasDynamicOffset = true;
         pushConstantsLayout = getBindGroupLayout("pushConstants", { pushConstantsEntry });
+
+        WGPUBufferDescriptor rootFallbackDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+        rootFallbackDesc.size = RootDescriptorBindingSize;
+        rootFallbackDesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage;
+        rootFallbackBuffer = wgpuDeviceCreateBuffer(device, &rootFallbackDesc);
         capabilities.triangleFan = false;
         capabilities.dynamicDepthBias = false;
         capabilities.queryPools = false;
@@ -3570,6 +3693,10 @@ namespace plume {
 
         if (clearShader != nullptr) {
             wgpuShaderModuleRelease(clearShader);
+        }
+
+        if (rootFallbackBuffer != nullptr) {
+            wgpuBufferRelease(rootFallbackBuffer);
         }
 
         if (emptyBindGroup != nullptr) {
