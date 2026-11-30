@@ -174,6 +174,11 @@ namespace plume {
         case RenderFormat::R32_FLOAT: return WGPUTextureFormat_R32Float;
         case RenderFormat::D32_FLOAT: return WGPUTextureFormat_Depth32Float;
         case RenderFormat::D32_FLOAT_S8_UINT: return WGPUTextureFormat_Depth32FloatStencil8;
+        // Core WebGPU: the depth bits are 24 or more, at the browser's choice, so their values may not match D3D12's
+        // or Vulkan's bit for bit.
+        case RenderFormat::D24_UNORM_S8_UINT: return WGPUTextureFormat_Depth24PlusStencil8;
+        // Core WebGPU samples it; rendering to it needs the optional rg11b10ufloat-renderable feature.
+        case RenderFormat::R11G11B10_FLOAT: return WGPUTextureFormat_RG11B10Ufloat;
         case RenderFormat::R32_UINT: return WGPUTextureFormat_R32Uint;
         case RenderFormat::R32_SINT: return WGPUTextureFormat_R32Sint;
         case RenderFormat::R8G8_TYPELESS:
@@ -262,6 +267,8 @@ namespace plume {
         case RenderFormat::R8_UINT: return WGPUVertexFormat_Uint8;
         case RenderFormat::R8_SINT: return WGPUVertexFormat_Sint8;
         default:
+            // R16G16_SSCALED and R16G16B16A16_SSCALED among them: a caller reads SINT and converts in the shader, as on
+            // D3D12.
             PLUME_WEBGPU_UNSUPPORTED("a vertex format WebGPU doesn't have was asked for");
             return WGPUVertexFormat_Float32;
         }
@@ -724,7 +731,7 @@ namespace plume {
         if ((defaultView == nullptr) && (texture != nullptr)) {
             WGPUTextureViewDescriptor viewDesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
             viewDesc.dimension = viewDimension(desc, nullptr);
-            if (desc.format == RenderFormat::D32_FLOAT_S8_UINT) {
+            if ((desc.format == RenderFormat::D32_FLOAT_S8_UINT) || (desc.format == RenderFormat::D24_UNORM_S8_UINT)) {
                 viewDesc.aspect = WGPUTextureAspect_All;
             }
 
@@ -1742,6 +1749,11 @@ namespace plume {
         pipelineDesc.vertex.constants = constants.data();
         pipelineDesc.vertex.bufferCount = bufferLayouts.size();
         pipelineDesc.vertex.buffers = bufferLayouts.data();
+        if (desc.fillMode == RenderFillMode::WIREFRAME) {
+            // WebGPU only fills; a wireframe pipeline draws solid.
+            PLUME_WEBGPU_UNSUPPORTED("a wireframe fill mode was asked for");
+        }
+
         pipelineDesc.primitive.topology = toWGPU(desc.primitiveTopology);
         pipelineDesc.primitive.frontFace = (desc.frontFace == RenderFrontFace::COUNTER_CLOCKWISE) ? WGPUFrontFace_CCW : WGPUFrontFace_CW;
         pipelineDesc.primitive.cullMode = (desc.cullMode == RenderCullMode::FRONT) ? WGPUCullMode_Front : ((desc.cullMode == RenderCullMode::BACK) ? WGPUCullMode_Back : WGPUCullMode_None);
@@ -3520,6 +3532,7 @@ namespace plume {
         float32Blendable = wgpuDeviceHasFeature(device, WGPUFeatureName_Float32Blendable);
         depthClipControl = wgpuDeviceHasFeature(device, WGPUFeatureName_DepthClipControl);
         depth32FloatStencil8 = wgpuDeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8);
+        rg11b10UfloatRenderable = wgpuDeviceHasFeature(device, WGPUFeatureName_RG11B10UfloatRenderable);
         capabilities.dualSourceBlending = wgpuDeviceHasFeature(device, WGPUFeatureName_DualSourceBlending);
 
         WGPULimits limits = WGPU_LIMITS_INIT;
@@ -3859,6 +3872,11 @@ namespace plume {
         // Core WebGPU guarantees 1 and 4 samples for every renderable format. D32_FLOAT_S8_UINT is an optional feature,
         // depth32float-stencil8, and a device without it has no such format.
         if ((format == RenderFormat::D32_FLOAT_S8_UINT) && !depth32FloatStencil8) {
+            return 0;
+        }
+
+        // R11G11B10_FLOAT renders only with rg11b10ufloat-renderable, and then with 1 or 4 samples too.
+        if ((format == RenderFormat::R11G11B10_FLOAT) && !rg11b10UfloatRenderable) {
             return 0;
         }
 

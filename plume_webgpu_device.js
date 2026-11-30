@@ -25,7 +25,7 @@
     }
 
     const optionalFeatures = ['float32-filterable', 'float32-blendable', 'depth-clip-control', 'dual-source-blending', 'texture-compression-bc', 'timestamp-query',
-      'depth32float-stencil8'];
+      'depth32float-stencil8', 'rg11b10ufloat-renderable'];
     const requiredFeatures = optionalFeatures.filter((feature) => adapter.features.has(feature));
     const raisedLimits = ['maxSampledTexturesPerShaderStage', 'maxSamplersPerShaderStage', 'maxStorageBuffersPerShaderStage',
       'maxStorageTexturesPerShaderStage', 'maxBindingsPerBindGroup', 'maxStorageBufferBindingSize', 'maxBufferSize',

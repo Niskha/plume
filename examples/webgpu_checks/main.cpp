@@ -360,6 +360,62 @@ static void checkRectangleClears(Context &ctx) {
     depthReadback->unmap();
 }
 
+// The formats re:Blue's plume adds: a D24_UNORM_S8_UINT depth target (depth24plus-stencil8) and an R11G11B10_FLOAT
+// color target, cleared to (1, 0.5, 0.25) with depth 1, then depth 0.25 over the bottom half, and the blue triangle at
+// depth 0.5 tested LESS: blue above, the clear color kept below. WebGPU can't copy depth24plus out, so the depth shows
+// only through the draw it blocks. R11G11B10_FLOAT renders only with rg11b10ufloat-renderable.
+static void checkReBlueFormats(Context &ctx) {
+    const uint32_t Size = 64;
+    const bool renderable = ctx.device->getSampleCountsSupported(RenderFormat::R11G11B10_FLOAT) != 0;
+    const RenderFormat colorFormat = renderable ? RenderFormat::R11G11B10_FLOAT : RenderFormat::R8G8B8A8_UNORM;
+    auto color = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, colorFormat));
+    auto depth = ctx.device->createTexture(RenderTextureDesc::DepthTarget(Size, Size, RenderFormat::D24_UNORM_S8_UINT));
+    const RenderTexture *colorTargets[] = { color.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(colorTargets, 1, depth.get()));
+    auto layout = ctx.device->createPipelineLayout(RenderPipelineLayoutDesc());
+    auto vertexShader = ctx.device->createShader(DrawShader, strlen(DrawShader), "vs", RenderShaderFormat::WGSL);
+    auto pixelShader = ctx.device->createShader(DrawShader, strlen(DrawShader), "fs", RenderShaderFormat::WGSL);
+    RenderGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.pipelineLayout = layout.get();
+    pipelineDesc.vertexShader = vertexShader.get();
+    pipelineDesc.pixelShader = pixelShader.get();
+    pipelineDesc.depthEnabled = true;
+    pipelineDesc.depthWriteEnabled = true;
+    pipelineDesc.depthFunction = RenderComparisonFunction::LESS;
+    pipelineDesc.depthTargetFormat = RenderFormat::D24_UNORM_S8_UINT;
+    pipelineDesc.renderTargetFormat[0] = colorFormat;
+    pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    pipelineDesc.renderTargetCount = 1;
+    auto pipeline = ctx.device->createGraphicsPipeline(pipelineDesc);
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+
+    const RenderRect bottomHalf(0, Size / 2, Size, Size);
+    ctx.commandList->begin();
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(pipeline.get());
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->clearColor(0, RenderColor(1.0f, 0.5f, 0.25f, 1.0f));
+    ctx.commandList->clearDepthStencil(true, true, 1.0f, 0);
+    ctx.commandList->clearDepthStencil(true, true, 0.25f, 0, &bottomHalf, 1);
+    ctx.commandList->drawInstanced(3, 1, 0, 0);
+    ctx.commandList->setFramebuffer(nullptr);
+    ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(readback.get(), colorFormat, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(color.get()));
+    ctx.execute();
+
+    const uint32_t *pixels = static_cast<const uint32_t *>(readback->map());
+    const uint32_t top = pixels[10 * Size + 10], bottom = pixels[50 * Size + 10];
+    // R11G11B10_FLOAT packs R and G as 6e5 floats (bias 15) in bits 0-10 and 11-21, and B as a 5e5 float in 22-31:
+    // 1.0 is 0x3C0 (11 bits) or 0x1E0 (10 bits), 0.5 is 0x380, and 0.25 is 0x1A0 (10 bits).
+    const uint32_t Blue = renderable ? (0x1E0u << 22) : 0xFFFF0000u;
+    const uint32_t Cleared = renderable ? (0x3C0u | (0x380u << 11) | (0x1A0u << 22)) : 0xFF4080FFu;
+    char detail[160];
+    snprintf(detail, sizeof(detail), "%s, top %08X bottom %08X", renderable ? "R11G11B10_FLOAT" : "R8G8B8A8_UNORM (no rg11b10ufloat-renderable)", top, bottom);
+    check((top == Blue) && (bottom == Cleared), "D24_UNORM_S8_UINT depth blocking a draw, into an R11G11B10_FLOAT target", detail);
+    readback->unmap();
+}
+
 // Kept, since unconfiguring the canvas when it goes would clear it.
 static std::unique_ptr<RenderSwapChain> swapChain;
 
@@ -423,6 +479,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkPushConstantsAcrossDraws(ctx);
     checkStorageTexture(ctx);
     checkRectangleClears(ctx);
+    checkReBlueFormats(ctx);
     checkPresent(ctx);
     printf("plume WebGPU checks: %u of %u passed\n", passed, checked);
 }

@@ -704,6 +704,7 @@ namespace plume {
         uint64_t pushConstantsChunkCount = 0;
         bool depthClipControl = false;
         bool depth32FloatStencil8 = false;
+        bool rg11b10UfloatRenderable = false;
         WGPUBindGroupLayout emptyLayout = nullptr;
         WGPUBindGroup emptyBindGroup = nullptr;
         // The handleSerial of every buffer not destroyed yet, so a descriptor set can tell a buffer it still binds
