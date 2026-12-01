@@ -79,6 +79,42 @@ static const char DrawShader[] = R"(
 }
 )";
 
+// A Xenos pixel shader exports depth whatever its draw binds: this one writes a color and a depth.
+static const char DepthExportShader[] = R"(
+struct Output {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs() -> Output {
+    return Output(vec4f(0.0, 1.0, 0.0, 1.0), 0.25);
+}
+)";
+
+// Four strip vertices covering the target, from their index: a quad.
+static const char StripShader[] = R"(
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f {
+    return vec4f(0.0, 1.0, 0.0, 1.0);
+}
+)";
+
+// Every fragment counted in a storage buffer one word long, as re:Blue's occlusion counter is.
+static const char WordCounterShader[] = R"(
+@group(0) @binding(0) var<storage, read_write> counter: array<atomic<u32>>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f {
+    atomicAdd(&counter[0], 1u);
+    return vec4f(0.0, 0.0, 1.0, 1.0);
+}
+)";
+
 static const char PushConstantsDrawShader[] = R"(
 struct PushConstants { color: vec4f }
 @group(3) @binding(999) var<uniform> pushConstants: PushConstants;
@@ -276,6 +312,145 @@ static void checkPushConstantsAcrossDraws(Context &ctx) {
     char detail[160];
     snprintf(detail, sizeof(detail), "quarters %08X %08X %08X %08X", quarters[0], quarters[1], quarters[2], quarters[3]);
     check((quarters[0] == Red) && (quarters[1] == Red) && (quarters[2] == Green) && (quarters[3] == Red), "push constants across a pass's draws, placed by their first instance", detail);
+    readback->unmap();
+}
+
+// A pipeline whose pixel shader exports depth, with a color target and no depth target: D3D12 and Vulkan discard the
+// depth, WebGPU refuses such a pipeline unless plume drops the export, so the draw has to color the target.
+static void checkDepthExportWithoutDepthTarget(Context &ctx) {
+    const uint32_t Size = 64;
+    auto color = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, RenderFormat::R8G8B8A8_UNORM));
+    const RenderTexture *colorTargets[] = { color.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(colorTargets, 1));
+    auto layout = ctx.device->createPipelineLayout(RenderPipelineLayoutDesc(nullptr, 0, nullptr, 0));
+    auto vertexShader = ctx.device->createShader(DepthExportShader, strlen(DepthExportShader), "vs", RenderShaderFormat::WGSL);
+    auto pixelShader = ctx.device->createShader(DepthExportShader, strlen(DepthExportShader), "fs", RenderShaderFormat::WGSL);
+    RenderGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.pipelineLayout = layout.get();
+    pipelineDesc.vertexShader = vertexShader.get();
+    pipelineDesc.pixelShader = pixelShader.get();
+    pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+    pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    pipelineDesc.renderTargetCount = 1;
+    auto pipeline = ctx.device->createGraphicsPipeline(pipelineDesc);
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+
+    ctx.commandList->begin();
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(pipeline.get());
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->clearColor(0, RenderColor(1.0f, 0.0f, 0.0f, 1.0f));
+    ctx.commandList->drawInstanced(3, 1, 0, 0);
+    ctx.commandList->setFramebuffer(nullptr);
+    ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(readback.get(), RenderFormat::R8G8B8A8_UNORM, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(color.get()));
+    ctx.execute();
+
+    const uint32_t *pixels = static_cast<const uint32_t *>(readback->map());
+    const uint32_t Green = 0xFF00FF00;
+    const uint32_t center = pixels[(Size / 2) * Size + Size / 2];
+    char detail[64];
+    snprintf(detail, sizeof(detail), "center %08X", center);
+    check(center == Green, "a pixel shader's depth export without a depth target is dropped, its color drawn", detail);
+    readback->unmap();
+}
+
+// An indexed draw with a triangle strip pipeline: WebGPU refuses it unless the pipeline was built with the index
+// buffer's format, so plume builds a variant for it. The strip's quad has to cover the target.
+static void checkIndexedTriangleStrip(Context &ctx) {
+    const uint32_t Size = 64;
+    auto color = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, RenderFormat::R8G8B8A8_UNORM));
+    const RenderTexture *colorTargets[] = { color.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(colorTargets, 1));
+    auto layout = ctx.device->createPipelineLayout(RenderPipelineLayoutDesc(nullptr, 0, nullptr, 0));
+    auto vertexShader = ctx.device->createShader(StripShader, strlen(StripShader), "vs", RenderShaderFormat::WGSL);
+    auto pixelShader = ctx.device->createShader(StripShader, strlen(StripShader), "fs", RenderShaderFormat::WGSL);
+    RenderGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.pipelineLayout = layout.get();
+    pipelineDesc.vertexShader = vertexShader.get();
+    pipelineDesc.pixelShader = pixelShader.get();
+    pipelineDesc.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_STRIP;
+    pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+    pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    pipelineDesc.renderTargetCount = 1;
+    auto pipeline = ctx.device->createGraphicsPipeline(pipelineDesc);
+
+    const uint16_t indices[4] = { 0, 1, 2, 3 };
+    auto indexBuffer = ctx.device->createBuffer(RenderBufferDesc::IndexBuffer(sizeof(indices), RenderHeapType::UPLOAD));
+    memcpy(indexBuffer->map(), indices, sizeof(indices));
+    indexBuffer->unmap();
+    const RenderIndexBufferView indexView(RenderBufferReference(indexBuffer.get()), sizeof(indices), RenderFormat::R16_UINT);
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+
+    ctx.commandList->begin();
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(pipeline.get());
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->clearColor(0, RenderColor(1.0f, 0.0f, 0.0f, 1.0f));
+    ctx.commandList->setIndexBuffer(&indexView);
+    ctx.commandList->drawIndexedInstanced(4, 1, 0, 0, 0);
+    ctx.commandList->setFramebuffer(nullptr);
+    ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(readback.get(), RenderFormat::R8G8B8A8_UNORM, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(color.get()));
+    ctx.execute();
+
+    const uint32_t *pixels = static_cast<const uint32_t *>(readback->map());
+    const uint32_t Green = 0xFF00FF00;
+    const uint32_t corners[4] = { pixels[1 * Size + 1], pixels[1 * Size + Size - 2], pixels[(Size - 2) * Size + 1], pixels[(Size - 2) * Size + Size - 2] };
+    char detail[96];
+    snprintf(detail, sizeof(detail), "corners %08X %08X %08X %08X", corners[0], corners[1], corners[2], corners[3]);
+    check((corners[0] == Green) && (corners[1] == Green) && (corners[2] == Green) && (corners[3] == Green), "an indexed draw with a triangle strip pipeline (16-bit indices)", detail);
+    readback->unmap();
+}
+
+// A storage root descriptor on a buffer one word long: plume rounded its binding down to 16 bytes, to nothing, and
+// the browser then refused the frame's commands.
+static void checkWordStorageRootDescriptor(Context &ctx) {
+    const uint32_t Size = 64;
+    auto color = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, RenderFormat::R8G8B8A8_UNORM));
+    const RenderTexture *colorTargets[] = { color.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(colorTargets, 1));
+    const RenderRootDescriptorDesc rootDesc(0, 0, RenderRootDescriptorType::UNORDERED_ACCESS);
+    RenderPipelineLayoutDesc layoutDesc;
+    layoutDesc.rootDescriptorDescs = &rootDesc;
+    layoutDesc.rootDescriptorDescsCount = 1;
+    auto layout = ctx.device->createPipelineLayout(layoutDesc);
+    auto vertexShader = ctx.device->createShader(WordCounterShader, strlen(WordCounterShader), "vs", RenderShaderFormat::WGSL);
+    auto pixelShader = ctx.device->createShader(WordCounterShader, strlen(WordCounterShader), "fs", RenderShaderFormat::WGSL);
+    RenderGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.pipelineLayout = layout.get();
+    pipelineDesc.vertexShader = vertexShader.get();
+    pipelineDesc.pixelShader = pixelShader.get();
+    pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+    pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    pipelineDesc.renderTargetCount = 1;
+    auto pipeline = ctx.device->createGraphicsPipeline(pipelineDesc);
+
+    auto zero = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(uint32_t)));
+    memset(zero->map(), 0, sizeof(uint32_t));
+    zero->unmap();
+    auto counter = ctx.device->createBuffer(RenderBufferDesc::DefaultBuffer(sizeof(uint32_t), RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS));
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(sizeof(uint32_t)));
+
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(counter.get(), zero.get(), sizeof(uint32_t));
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(pipeline.get());
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->setGraphicsRootDescriptor(RenderBufferReference(counter.get()), 0);
+    ctx.commandList->drawInstanced(3, 1, 0, 0);
+    ctx.commandList->setFramebuffer(nullptr);
+    ctx.commandList->copyBufferRegion(readback.get(), counter.get(), sizeof(uint32_t));
+    ctx.execute();
+
+    const uint32_t counted = static_cast<const uint32_t *>(readback->map())[0];
+    char detail[64];
+    snprintf(detail, sizeof(detail), "%u fragments counted", counted);
+    check(counted == Size * Size, "a storage root descriptor on a buffer one word long", detail);
     readback->unmap();
 }
 
@@ -609,6 +784,9 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkFormattedBufferAndReadback(ctx);
     checkPushConstantsWithFourSets(ctx);
     checkPushConstantsAcrossDraws(ctx);
+    checkDepthExportWithoutDepthTarget(ctx);
+    checkIndexedTriangleStrip(ctx);
+    checkWordStorageRootDescriptor(ctx);
     checkStorageTexture(ctx);
     checkRectangleClears(ctx);
     checkReBlueFormats(ctx);

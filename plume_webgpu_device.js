@@ -24,7 +24,7 @@
       throw new Error('No WebGPU adapter.');
     }
 
-    const optionalFeatures = ['float32-filterable', 'float32-blendable', 'depth-clip-control', 'dual-source-blending', 'texture-compression-bc', 'timestamp-query',
+    const optionalFeatures = ['float32-filterable', 'float32-blendable', 'depth-clip-control', 'dual-source-blending', 'texture-compression-bc', 'texture-compression-bc-sliced-3d', 'timestamp-query',
       'depth32float-stencil8', 'rg11b10ufloat-renderable'];
     const requiredFeatures = optionalFeatures.filter((feature) => adapter.features.has(feature));
     const raisedLimits = ['maxSampledTexturesPerShaderStage', 'maxSamplersPerShaderStage', 'maxStorageBuffersPerShaderStage',

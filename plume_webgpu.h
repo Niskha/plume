@@ -264,6 +264,10 @@ namespace plume {
         std::string entryPointName;
         std::set<uint32_t> overrideIds;
         std::map<std::pair<uint32_t, uint32_t>, std::string> bindingTypes;
+        // A fragment shader that writes frag_depth, rewritten to write it to a color location no target reads
+        // (depthOutputLocation), for pipelines without a depth attachment. Null if it doesn't write depth.
+        WGPUShaderModule noDepthModule = nullptr;
+        uint32_t depthOutputLocation = 0;
 
         WebGPUShader(WebGPUDevice *device, const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format);
         ~WebGPUShader() override;
@@ -395,13 +399,17 @@ namespace plume {
         std::vector<uint32_t> bufferSlots;
         std::vector<RenderSpecConstant> specConstants;
         std::map<WGPUPipelineLayout, WGPURenderPipeline> pipelines;
+        // A strip pipeline's variants for indexed draws, by the index buffer's format: WebGPU refuses an indexed draw
+        // with a strip pipeline built without the format (its primitive restart value).
+        std::map<std::pair<WGPUPipelineLayout, WGPUIndexFormat>, WGPURenderPipeline> stripIndexedPipelines;
         std::shared_ptr<WebGPURenderPipelineBuilds> builds;
 
         WebGPUGraphicsPipeline(WebGPUDevice *device, const RenderGraphicsPipelineDesc &desc);
         ~WebGPUGraphicsPipeline() override;
         bool isReady() override;
         WGPURenderPipeline get(WGPUPipelineLayout layout);
-        WGPURenderPipeline build(WGPUPipelineLayout layout, bool async, bool deferIfShared = true);
+        WGPURenderPipeline getStripIndexed(WGPUPipelineLayout layout, WGPUIndexFormat indexFormat);
+        WGPURenderPipeline build(WGPUPipelineLayout layout, bool async, bool deferIfShared = true, WGPUIndexFormat stripIndexFormat = WGPUIndexFormat_Undefined);
     };
 
     struct WebGPUPipelineLayout : RenderPipelineLayout {
@@ -685,7 +693,7 @@ namespace plume {
         void setPassPipeline(WGPURenderPipeline renderPipeline);
         void clearRects(int32_t colorAttachment, const RenderColor &color, bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *rects, uint32_t rectCount);
         void copiedInto(const RenderBuffer *buffer);
-        bool prepareDraw(bool drawsNothing);
+        bool prepareDraw(bool drawsNothing, bool indexed);
         void setPushConstants(BindState &state, uint32_t rangeIndex, const void *data, uint32_t offset, uint32_t size);
         WGPUPipelineLayout resolveBindings(BindState &state, bool drawWith = true);
         void bindGroups(BindState &state, WGPURenderPassEncoder renderPass, WGPUComputePassEncoder computePass);

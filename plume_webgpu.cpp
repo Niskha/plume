@@ -911,6 +911,41 @@ namespace plume {
 
         numbersAfter("@id(", [&](uint32_t id) { overrideIds.insert(id); });
 
+        // D3D12 and Vulkan discard a depth export when the pipeline has no depth attachment (a Xenos pixel shader
+        // exports depth whatever its draw binds), but WebGPU refuses a pipeline whose fragment stage writes
+        // frag_depth without depth-stencil state. So such a pipeline gets this module instead: the depth output
+        // becomes a color output at a location the pipeline has no target for, which WebGPU discards.
+        const char *const fragDepth = "@builtin(frag_depth)";
+        const size_t depthAt = source.find(fragDepth);
+        if ((depthAt != std::string::npos) && (source.find(fragDepth, depthAt + 1) == std::string::npos)) {
+            // The other outputs' locations: those in the output struct, if the depth is a member of one (a struct's
+            // brace still open at it), rather than the entry point's return type.
+            std::set<uint32_t> usedLocations;
+            const size_t open = source.rfind('{', depthAt);
+            const size_t close = source.rfind('}', depthAt);
+            if ((open != std::string::npos) && ((close == std::string::npos) || (close < open))) {
+                const size_t end = source.find('}', depthAt);
+                for (size_t i = source.find("@location(", open); (i != std::string::npos) && (i < end); i = source.find("@location(", i + 1)) {
+                    usedLocations.insert(uint32_t(strtoul(source.c_str() + i + strlen("@location("), nullptr, 10)));
+                }
+            }
+
+            // The highest free one, so that it is past the pipeline's color targets.
+            for (uint32_t location = RenderGraphicsPipelineDesc::MaxRenderTargets; location > 0; location--) {
+                if (usedLocations.count(location - 1) == 0) {
+                    depthOutputLocation = location - 1;
+                    std::string rewritten = source;
+                    rewritten.replace(depthAt, strlen(fragDepth), "@location(" + std::to_string(depthOutputLocation) + ")");
+                    WGPUShaderSourceWGSL noDepthSource = WGPU_SHADER_SOURCE_WGSL_INIT;
+                    noDepthSource.code = { rewritten.data(), rewritten.size() };
+                    WGPUShaderModuleDescriptor noDepthDesc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+                    noDepthDesc.nextInChain = &noDepthSource.chain;
+                    noDepthModule = wgpuDeviceCreateShaderModule(device->device, &noDepthDesc);
+                    break;
+                }
+            }
+        }
+
         WGPUShaderStage stage = WGPUShaderStage_None;
         if (source.find("@vertex") != std::string::npos) {
             stage |= WGPUShaderStage_Vertex;
@@ -973,6 +1008,10 @@ namespace plume {
     WebGPUShader::~WebGPUShader() {
         if (module != nullptr) {
             wgpuShaderModuleRelease(module);
+        }
+
+        if (noDepthModule != nullptr) {
+            wgpuShaderModuleRelease(noDepthModule);
         }
     }
 
@@ -1611,6 +1650,14 @@ namespace plume {
             PLUME_WEBGPU_UNSUPPORTED("logic ops are ignored");
         }
 
+        // A depth export without a depth attachment: the shader's module that discards it (WebGPUShader).
+        const WebGPUShader *pixelShader = static_cast<const WebGPUShader *>(desc.pixelShader);
+        if ((desc.depthTargetFormat == RenderFormat::UNKNOWN) && (pixelShader != nullptr) && (pixelShader->noDepthModule != nullptr) && (pixelShader->depthOutputLocation >= desc.renderTargetCount)) {
+            wgpuShaderModuleRelease(pixelStage.module);
+            pixelStage.module = pixelShader->noDepthModule;
+            wgpuShaderModuleAddRef(pixelStage.module);
+        }
+
         this->desc = desc;
         inputSlots.assign(desc.inputSlots, desc.inputSlots + desc.inputSlotsCount);
         inputElements.assign(desc.inputElements, desc.inputElements + desc.inputElementsCount);
@@ -1676,6 +1723,10 @@ namespace plume {
         for (auto &it : pipelines) {
             wgpuRenderPipelineRelease(it.second);
         }
+
+        for (auto &it : stripIndexedPipelines) {
+            wgpuRenderPipelineRelease(it.second);
+        }
     }
 
     static void renderPipelineBuilt(WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline result, WGPUStringView message, void *userdata1, void *userdata2) {
@@ -1738,7 +1789,17 @@ namespace plume {
         return build(layout, false);
     }
 
-    WGPURenderPipeline WebGPUGraphicsPipeline::build(WGPUPipelineLayout layout, bool async, bool deferIfShared) {
+    // Built in line the first time an indexed draw wants it, as get() builds a pipeline no build in the background made.
+    WGPURenderPipeline WebGPUGraphicsPipeline::getStripIndexed(WGPUPipelineLayout layout, WGPUIndexFormat indexFormat) {
+        auto it = stripIndexedPipelines.find({ layout, indexFormat });
+        if (it != stripIndexedPipelines.end()) {
+            return it->second;
+        }
+
+        return build(layout, false, false, indexFormat);
+    }
+
+    WGPURenderPipeline WebGPUGraphicsPipeline::build(WGPUPipelineLayout layout, bool async, bool deferIfShared, WGPUIndexFormat stripIndexFormat) {
         // A build in the background whose shaders, constants and layout match one in flight waits for it, and starts once
         // that one is built, when the browser has them compiled: Chrome compiles each pipeline's shaders on its own, so
         // RT64's ubershader (one 240 KB pixel shader, a pipeline per depth and coverage state) built 8 times over at once.
@@ -1805,6 +1866,7 @@ namespace plume {
         }
 
         pipelineDesc.primitive.topology = toWGPU(desc.primitiveTopology);
+        pipelineDesc.primitive.stripIndexFormat = stripIndexFormat;
         pipelineDesc.primitive.frontFace = (desc.frontFace == RenderFrontFace::COUNTER_CLOCKWISE) ? WGPUFrontFace_CCW : WGPUFrontFace_CW;
         pipelineDesc.primitive.cullMode = (desc.cullMode == RenderCullMode::FRONT) ? WGPUCullMode_Front : ((desc.cullMode == RenderCullMode::BACK) ? WGPUCullMode_Back : WGPUCullMode_None);
         pipelineDesc.primitive.unclippedDepth = !desc.depthClipEnabled && device->depthClipControl;
@@ -1871,7 +1933,13 @@ namespace plume {
         }
 
         WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(device->device, &pipelineDesc);
-        pipelines[layout] = pipeline;
+        if (stripIndexFormat != WGPUIndexFormat_Undefined) {
+            stripIndexedPipelines[{ layout, stripIndexFormat }] = pipeline;
+        }
+        else {
+            pipelines[layout] = pipeline;
+        }
+
         return pipeline;
     }
 
@@ -3046,7 +3114,7 @@ namespace plume {
         return true;
     }
 
-    bool WebGPUCommandList::prepareDraw(bool drawsNothing) {
+    bool WebGPUCommandList::prepareDraw(bool drawsNothing, bool indexed) {
         if (!beginRenderPass()) {
             return false;
         }
@@ -3069,7 +3137,16 @@ namespace plume {
             return false;
         }
 
-        setPassPipeline(const_cast<WebGPUGraphicsPipeline *>(graphicsPipeline)->get(layout));
+        WebGPUGraphicsPipeline *drawPipeline = const_cast<WebGPUGraphicsPipeline *>(graphicsPipeline);
+        const RenderPrimitiveTopology topology = graphicsPipeline->desc.primitiveTopology;
+        const bool strip = (topology == RenderPrimitiveTopology::TRIANGLE_STRIP) || (topology == RenderPrimitiveTopology::LINE_STRIP);
+        if (indexed && strip && (indexBuffer.buffer.ref != nullptr)) {
+            setPassPipeline(drawPipeline->getStripIndexed(layout, toIndexFormat(indexBuffer.format)));
+        }
+        else {
+            setPassPipeline(drawPipeline->get(layout));
+        }
+
         if (graphicsPipeline->desc.stencilEnabled && (!pass.stencilReferenceSet || (pass.stencilReference != graphicsPipeline->desc.stencilReference))) {
             wgpuRenderPassEncoderSetStencilReference(renderPass, graphicsPipeline->desc.stencilReference);
             pass.stencilReference = graphicsPipeline->desc.stencilReference;
@@ -3169,13 +3246,13 @@ namespace plume {
     }
 
     void WebGPUCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
-        if (prepareDraw((vertexCountPerInstance == 0) || (instanceCount == 0))) {
+        if (prepareDraw((vertexCountPerInstance == 0) || (instanceCount == 0), false)) {
             wgpuRenderPassEncoderDraw(renderPass, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
         }
     }
 
     void WebGPUCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
-        if (prepareDraw((indexCountPerInstance == 0) || (instanceCount == 0))) {
+        if (prepareDraw((indexCountPerInstance == 0) || (instanceCount == 0), true)) {
             wgpuRenderPassEncoderDrawIndexed(renderPass, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
         }
     }
@@ -3257,15 +3334,19 @@ namespace plume {
                 // A dynamic offset is a multiple of 256 (minUniformBufferOffsetAlignment and its storage twin), which
                 // what D3D12 asks of a root CBV's address already.
                 assert(((reference.offset % 256) == 0) && "A root descriptor's offset must be a multiple of 256.");
+                // A uniform binding is a multiple of 16 bytes long, a storage one of 4 (re:Blue's occlusion counter is a
+                // single word, which rounding to 16 made an empty binding that invalidated the frame's commands).
+                const bool constants = layout->rootDescriptors[i].type == RenderRootDescriptorType::CONSTANT_BUFFER;
+                const uint64_t sizeMask = ~uint64_t(constants ? 15 : 3);
                 const uint64_t size = std::min<uint64_t>(RootDescriptorBindingSize, buffer->size);
                 entry.buffer = buffer->buffer;
-                entry.size = size & ~uint64_t(15);
+                entry.size = size & sizeMask;
                 // The binding's window can't run past the buffer's end, so near it the window starts earlier.
                 offset = std::min<uint64_t>(reference.offset, buffer->size - entry.size);
                 if (offset != reference.offset) {
                     offset = 0;
                     entry.offset = reference.offset;
-                    entry.size = std::min<uint64_t>(entry.size, buffer->size - reference.offset) & ~uint64_t(15);
+                    entry.size = std::min<uint64_t>(entry.size, buffer->size - reference.offset) & sizeMask;
                 }
 
                 appendKey(key, 'b', uint64_t(buffer->handleSerial), uint64_t(entry.offset), uint64_t(entry.size));
