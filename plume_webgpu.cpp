@@ -1577,6 +1577,18 @@ namespace plume {
         this->desc = desc;
         inputSlots.assign(desc.inputSlots, desc.inputSlots + desc.inputSlotsCount);
         inputElements.assign(desc.inputElements, desc.inputElements + desc.inputElementsCount);
+        for (const RenderInputElement &element : inputElements) {
+            const bool declared = std::any_of(inputSlots.begin(), inputSlots.end(), [&](const RenderInputSlot &slot) { return slot.index == element.slotIndex; });
+            if (declared && (element.slotIndex < WebGPUCommandList::MaxInputSlots) && (std::find(bufferSlots.begin(), bufferSlots.end(), element.slotIndex) == bufferSlots.end())) {
+                bufferSlots.emplace_back(element.slotIndex);
+            }
+        }
+
+        std::sort(bufferSlots.begin(), bufferSlots.end());
+        if (bufferSlots.size() > WebGPUCommandList::MaxVertexBuffers) {
+            PLUME_WEBGPU_UNSUPPORTED("a pipeline reads more vertex buffers than WebGPU's 8: the rest are left out");
+            bufferSlots.resize(WebGPUCommandList::MaxVertexBuffers);
+        }
         specConstants.assign(desc.specConstants, desc.specConstants + desc.specConstantsCount);
         this->desc.inputSlots = nullptr;
         this->desc.inputElements = nullptr;
@@ -1705,38 +1717,35 @@ namespace plume {
         std::vector<std::string> pixelKeys;
         std::vector<WGPUConstantEntry> pixelConstants = toConstantEntries(specConstants, pixelStage, pixelKeys);
 
-        // Vertex input.
-        std::vector<std::vector<WGPUVertexAttribute>> attributes(inputSlots.size());
-        std::vector<WGPUVertexBufferLayout> bufferLayouts;
-        uint32_t maxSlotIndex = 0;
-        for (const RenderInputSlot &slot : inputSlots) {
-            maxSlotIndex = std::max(maxSlotIndex, slot.index + 1);
-        }
-
-        bufferLayouts.resize(maxSlotIndex);
-        attributes.resize(maxSlotIndex);
-        for (WGPUVertexBufferLayout &bufferLayout : bufferLayouts) {
+        // Vertex input: a buffer for each slot the inputs read (bufferSlots), in that order.
+        const uint32_t bufferCount = uint32_t(bufferSlots.size());
+        std::vector<std::vector<WGPUVertexAttribute>> attributes(bufferCount);
+        std::vector<WGPUVertexBufferLayout> bufferLayouts(bufferCount);
+        for (uint32_t i = 0; i < bufferCount; i++) {
+            WGPUVertexBufferLayout &bufferLayout = bufferLayouts[i];
             bufferLayout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-            // A slot no input uses stays Undefined with no attributes, which leaves it out.
-            bufferLayout.stepMode = WGPUVertexStepMode_Undefined;
-        }
-
-        for (const RenderInputSlot &slot : inputSlots) {
-            WGPUVertexBufferLayout &bufferLayout = bufferLayouts[slot.index];
-            bufferLayout.stepMode = (slot.classification == RenderInputSlotClassification::PER_INSTANCE_DATA) ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
-            bufferLayout.arrayStride = slot.stride;
+            for (const RenderInputSlot &slot : inputSlots) {
+                if (slot.index == bufferSlots[i]) {
+                    bufferLayout.stepMode = (slot.classification == RenderInputSlotClassification::PER_INSTANCE_DATA) ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+                    bufferLayout.arrayStride = slot.stride;
+                }
+            }
         }
 
         for (const RenderInputElement &element : inputElements) {
-            assert(element.slotIndex < maxSlotIndex);
+            const auto found = std::find(bufferSlots.begin(), bufferSlots.end(), element.slotIndex);
+            if (found == bufferSlots.end()) {
+                continue;
+            }
+
             WGPUVertexAttribute attribute = WGPU_VERTEX_ATTRIBUTE_INIT;
             attribute.format = toVertexFormat(element.format);
             attribute.offset = element.alignedByteOffset;
             attribute.shaderLocation = element.location;
-            attributes[element.slotIndex].emplace_back(attribute);
+            attributes[found - bufferSlots.begin()].emplace_back(attribute);
         }
 
-        for (uint32_t i = 0; i < maxSlotIndex; i++) {
+        for (uint32_t i = 0; i < bufferCount; i++) {
             bufferLayouts[i].attributeCount = attributes[i].size();
             bufferLayouts[i].attributes = attributes[i].data();
         }
@@ -3028,16 +3037,36 @@ namespace plume {
 
         bindGroups(graphics, renderPass, nullptr);
 
-        if (renderStateDirty) {
-            for (uint32_t i = 0; i < vertexBufferCount; i++) {
-                const RenderVertexBufferView &view = vertexBuffers[i];
+        // Each of the pipeline's buffers from the slot it reads. Another pipeline may read other slots into the same
+        // buffer numbers, so a new one rebinds them.
+        if (renderStateDirty || (pass.vertexBufferPipeline != graphicsPipeline)) {
+            const std::vector<uint32_t> &bufferSlots = graphicsPipeline->bufferSlots;
+            for (uint32_t i = 0; i < bufferSlots.size(); i++) {
+                const uint32_t slot = bufferSlots[i];
+                const RenderVertexBufferView &view = vertexBuffers[slot];
                 RenderVertexBufferView &passView = pass.vertexBuffers[i];
-                if ((view.buffer.ref != nullptr) && ((view.buffer.ref != passView.buffer.ref) || (view.buffer.offset != passView.buffer.offset) || (view.size != passView.size))) {
-                    const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(view.buffer.ref);
-                    wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, buffer->buffer, view.buffer.offset, view.size);
+                const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(view.buffer.ref);
+                // No view, or one starting past its buffer's end (WebGPU rejects a binding that runs past it): zeros.
+                const bool zero = (buffer == nullptr) || (buffer->buffer == nullptr) || (view.buffer.offset >= buffer->size);
+                if (zero) {
+                    if (!pass.vertexBufferZero[i]) {
+                        wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, device->zeroVertexBuffer, 0, WebGPUDevice::ZeroVertexBufferSize);
+                        pass.vertexBufferZero[i] = true;
+                        passView = {};
+                    }
+
+                    pass.vertexBufferSlots[i] = slot;
+                }
+                else if (pass.vertexBufferZero[i] || (pass.vertexBufferSlots[i] != slot) || (view.buffer.ref != passView.buffer.ref) || (view.buffer.offset != passView.buffer.offset) || (view.size != passView.size)) {
+                    const uint64_t size = std::min<uint64_t>(view.size, buffer->size - view.buffer.offset);
+                    wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, buffer->buffer, view.buffer.offset, size);
                     passView = view;
+                    pass.vertexBufferSlots[i] = slot;
+                    pass.vertexBufferZero[i] = false;
                 }
             }
+
+            pass.vertexBufferPipeline = graphicsPipeline;
 
             const RenderIndexBufferView &passIndex = pass.indexBuffer;
             if ((indexBuffer.buffer.ref != nullptr) && (!pass.indexBufferSet || (indexBuffer.buffer.ref != passIndex.buffer.ref) || (indexBuffer.buffer.offset != passIndex.buffer.offset) ||
@@ -3201,7 +3230,8 @@ namespace plume {
                 appendKey(key, 'b', uint64_t(buffer->handleSerial), uint64_t(entry.offset), uint64_t(entry.size));
             }
             else {
-                entry.buffer = device->rootFallbackBuffer;
+                const bool constants = layout->rootDescriptors[i].type == RenderRootDescriptorType::CONSTANT_BUFFER;
+                entry.buffer = constants ? device->rootFallbackUniformBuffer : device->rootFallbackStorageBuffer;
                 entry.size = RootDescriptorBindingSize;
                 appendKey(key, 'n', uint32_t(entry.binding));
             }
@@ -3231,8 +3261,12 @@ namespace plume {
     }
 
     void WebGPUCommandList::setVertexBuffers(uint32_t startSlot, const RenderVertexBufferView *views, uint32_t viewCount, const RenderInputSlot *inputSlots) {
-        assert(startSlot + viewCount <= MaxVertexBuffers);
+        // Slots past MaxInputSlots are refused rather than written past the array.
+        if (startSlot >= MaxInputSlots) {
+            return;
+        }
 
+        viewCount = std::min(viewCount, MaxInputSlots - startSlot);
         for (uint32_t i = 0; i < viewCount; i++) {
             vertexBuffers[startSlot + i] = views[i];
         }
@@ -3441,6 +3475,17 @@ namespace plume {
             srcY = srcBox->top;
             srcZ = srcBox->front;
             extent = { uint32_t(srcBox->right - srcBox->left), uint32_t(srcBox->bottom - srcBox->top), uint32_t(std::max(srcBox->back - srcBox->front, 1)) };
+        }
+
+        // A block-compressed copy covers whole blocks: a mip smaller than a block (BC's 2x2 and 1x1) is copied as one
+        // block, as its physical size is in WebGPU (D3D12 and Vulkan take the smaller size).
+        const RenderTexture *blockTexture = dstIsTexture ? dstLocation.texture : (srcIsTexture ? srcLocation.texture : nullptr);
+        if (blockTexture != nullptr) {
+            const uint32_t blockWidth = RenderFormatBlockWidth(static_cast<const WebGPUTexture *>(blockTexture)->desc.format);
+            if (blockWidth > 1) {
+                extent.width = uint32_t(alignUp(extent.width, blockWidth));
+                extent.height = uint32_t(alignUp(extent.height, blockWidth));
+            }
         }
 
         if (!srcIsTexture && dstIsTexture) {
@@ -3671,8 +3716,15 @@ namespace plume {
 
         WGPUBufferDescriptor rootFallbackDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
         rootFallbackDesc.size = RootDescriptorBindingSize;
-        rootFallbackDesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage;
-        rootFallbackBuffer = wgpuDeviceCreateBuffer(device, &rootFallbackDesc);
+        rootFallbackDesc.usage = WGPUBufferUsage_Uniform;
+        rootFallbackUniformBuffer = wgpuDeviceCreateBuffer(device, &rootFallbackDesc);
+        rootFallbackDesc.usage = WGPUBufferUsage_Storage;
+        rootFallbackStorageBuffer = wgpuDeviceCreateBuffer(device, &rootFallbackDesc);
+
+        WGPUBufferDescriptor zeroVertexDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+        zeroVertexDesc.size = ZeroVertexBufferSize;
+        zeroVertexDesc.usage = WGPUBufferUsage_Vertex;
+        zeroVertexBuffer = wgpuDeviceCreateBuffer(device, &zeroVertexDesc);
         capabilities.triangleFan = false;
         capabilities.dynamicDepthBias = false;
         capabilities.queryPools = false;
@@ -3695,8 +3747,10 @@ namespace plume {
             wgpuShaderModuleRelease(clearShader);
         }
 
-        if (rootFallbackBuffer != nullptr) {
-            wgpuBufferRelease(rootFallbackBuffer);
+        for (WGPUBuffer fallback : { rootFallbackUniformBuffer, rootFallbackStorageBuffer, zeroVertexBuffer }) {
+            if (fallback != nullptr) {
+                wgpuBufferRelease(fallback);
+            }
         }
 
         if (emptyBindGroup != nullptr) {

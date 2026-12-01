@@ -384,6 +384,9 @@ namespace plume {
         WebGPUShaderStage pixelStage;
         std::vector<RenderInputSlot> inputSlots;
         std::vector<RenderInputElement> inputElements;
+        // The input slot each of the pipeline's vertex buffers is bound from: only the slots its inputs read, in slot
+        // order, so a desc declaring 16 slots (re:Blue's, the console's 16 streams) fits WebGPU's 8 when it uses 8.
+        std::vector<uint32_t> bufferSlots;
         std::vector<RenderSpecConstant> specConstants;
         std::map<WGPUPipelineLayout, WGPURenderPipeline> pipelines;
         std::shared_ptr<WebGPURenderPipelineBuilds> builds;
@@ -542,7 +545,10 @@ namespace plume {
 
     struct WebGPUCommandList : RenderCommandList {
         static const uint32_t MaxDescriptorSets = 8;
+        // WebGPU's guaranteed vertex buffers per pipeline, and the input slots a caller may set (D3D12 has 32). A
+        // pipeline uses only the slots its inputs read, renumbered from 0 (WebGPUGraphicsPipeline::bufferSlots).
         static const uint32_t MaxVertexBuffers = 8;
+        static const uint32_t MaxInputSlots = 32;
         static const uint32_t PushConstantsChunkSize = 64 * 1024;
 
         struct PushConstantsChunk {
@@ -586,7 +592,11 @@ namespace plume {
             uint32_t pushConstantsSize = 0;
             uint32_t stencilReference = 0;
             bool stencilReferenceSet = false;
+            // By WebGPU buffer, with the input slot each was bound from, and the pipeline whose slots those are.
             RenderVertexBufferView vertexBuffers[MaxVertexBuffers] = {};
+            uint32_t vertexBufferSlots[MaxVertexBuffers] = {};
+            bool vertexBufferZero[MaxVertexBuffers] = {};
+            const void *vertexBufferPipeline = nullptr;
             RenderIndexBufferView indexBuffer;
             bool indexBufferSet = false;
             RenderViewport viewport;
@@ -609,7 +619,7 @@ namespace plume {
         const WebGPUPipeline *pipeline = nullptr;
         BindState graphics;
         BindState compute;
-        RenderVertexBufferView vertexBuffers[MaxVertexBuffers] = {};
+        RenderVertexBufferView vertexBuffers[MaxInputSlots] = {};
         uint32_t vertexBufferCount = 0;
         RenderIndexBufferView indexBuffer;
         RenderViewport viewport;
@@ -728,8 +738,14 @@ namespace plume {
         uint32_t destroyedBufferBindings = 0;
         WGPUBindGroupLayoutEntry pushConstantsEntry = {};
         WGPUBindGroupLayout pushConstantsLayout = nullptr;
-        // Bound where a layout's root descriptor has had no buffer set: uniform and storage, RootDescriptorBindingSize.
-        WGPUBuffer rootFallbackBuffer = nullptr;
+        // Bound where a layout's root descriptor has had no buffer set, RootDescriptorBindingSize each: one for
+        // constant buffers and one for storage, since a buffer in both usages in one group is a validation error.
+        WGPUBuffer rootFallbackUniformBuffer = nullptr;
+        WGPUBuffer rootFallbackStorageBuffer = nullptr;
+        // Bound for a vertex buffer a pipeline declares but no view is set for (D3D12 and Vulkan read zeros from an
+        // unbound slot, WebGPU fails the draw): zeros, ZeroVertexBufferSize bytes.
+        WGPUBuffer zeroVertexBuffer = nullptr;
+        static const uint64_t ZeroVertexBufferSize = 4 * 1024 * 1024;
         std::unordered_map<std::string, WGPUBindGroupLayout> bindGroupLayouts;
         std::unordered_map<std::string, std::pair<WGPUBindGroup, std::list<std::string>::iterator>> bindGroups;
         std::list<std::string> bindGroupUses;
