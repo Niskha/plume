@@ -87,7 +87,8 @@
 // a copy took ~1.4 us a call in Chrome 155 against 0.13 straight (a 3 GB heap; 0.48 under 2 GB), ~9% of the page's
 // thread in Conker's Bad Fur Day with that thread slowed 3 times. (writeBuffer and writeTexture already pass a
 // subarray.)
-if (navigator.userAgent.includes('Firefox')) {
+// An AudioWorkletGlobalScope (an application's Wasm Audio Worklet loads this script too) has no navigator.
+if (globalThis.navigator?.userAgent.includes('Firefox')) {
   const copied = new Uint32Array(64);
   for (const name of ['GPUComputePassEncoder', 'GPURenderPassEncoder', 'GPURenderBundleEncoder']) {
     const encoder = globalThis[name];
