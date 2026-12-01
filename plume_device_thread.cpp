@@ -284,6 +284,9 @@ namespace plume {
         // for one smaller than CopiedUploadMaxSize.
         static constexpr uint64_t CopiedUploadMaxSize = 16 * 1024 * 1024;
         std::shared_ptr<uint8_t[]> uploadCopy;
+        // Ranges of uploadCopy marked written (markWritten) since the last execution, which then sends only those.
+        bool marksWrites = false;
+        std::vector<RenderRange> markedWrites;
 
         DTBuffer(DeviceThread *thread, std::unique_ptr<RenderBuffer> inner, const RenderBufferDesc &desc) : thread(thread), inner(inner.release()), size(desc.size) {
             uploadHeap = (desc.heapType == RenderHeapType::UPLOAD) || (desc.heapType == RenderHeapType::GPU_UPLOAD);
@@ -380,6 +383,19 @@ namespace plume {
 
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
+        }
+
+        // An upload buffer kept mapped at memory of its own here (uploadCopy) keeps the ranges, for the next execution to
+        // send; one mapped at the backend's memory has the backend keep them, in order with what is queued.
+        void markWritten(const RenderRange &range) override {
+            if (uploadHeap && (uploadCopy != nullptr)) {
+                std::scoped_lock lock(mappedUploadsMutex);
+                marksWrites = true;
+                markedWrites.emplace_back(std::min(range.begin, size), std::min(std::max(range.end, range.begin), size));
+                return;
+            }
+
+            thread->runAsync([buffer = inner, range]() { buffer->markWritten(range); });
         }
 
         bool isMapReady() override {
@@ -1351,6 +1367,26 @@ namespace plume {
             {
                 std::scoped_lock lock(mappedUploadsMutex);
                 for (DTBuffer *buffer : mappedUploads) {
+                    if (buffer->marksWrites) {
+                        // Only the ranges written since the last execution, which the backend's buffer then sends too.
+                        std::vector<std::pair<RenderRange, std::vector<uint8_t>>> writes;
+                        for (const RenderRange &range : buffer->markedWrites) {
+                            if (range.end > range.begin) {
+                                writes.emplace_back(range, std::vector<uint8_t>(buffer->uploadCopy.get() + range.begin, buffer->uploadCopy.get() + range.end));
+                            }
+                        }
+
+                        buffer->markedWrites.clear();
+                        thread->runAsync([inner = buffer->inner, writes = std::move(writes)]() {
+                            uint8_t *data = static_cast<uint8_t *>(inner->map(0, nullptr));
+                            for (const auto &[range, bytes] : writes) {
+                                memcpy(data + range.begin, bytes.data(), bytes.size());
+                                inner->markWritten(range);
+                            }
+                        });
+                        continue;
+                    }
+
                     thread->runAsync([inner = buffer->inner, bytes = std::vector<uint8_t>(buffer->uploadCopy.get(), buffer->uploadCopy.get() + buffer->size)]() {
                         memcpy(inner->map(0, nullptr), bytes.data(), bytes.size());
                     });

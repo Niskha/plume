@@ -32,6 +32,13 @@ namespace plume {
         // (WebGPU's READBACK buffers). A thread other than the device's can wait for it to turn true.
         virtual bool isMapReady() { return true; }
 
+        // Bytes [range.begin, range.end) of an upload buffer that stays mapped were written. A backend whose mapped
+        // memory isn't the GPU's (WebGPU, and the device-thread proxy's copies) then sends only the bytes marked at the
+        // next submission, instead of all the buffer holds: re:Blue keeps 16 MB of constants mapped and writes a few KB
+        // between submissions. A buffer never marked is sent whole, as before. Backends whose mapped memory is the
+        // GPU's ignore it.
+        virtual void markWritten(const RenderRange &range) { (void)range; }
+
         // Concrete implementation shortcuts.
         inline RenderBufferReference at(uint64_t offset) const {
             return RenderBufferReference(this, offset);

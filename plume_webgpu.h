@@ -198,6 +198,10 @@ namespace plume {
         // workloads at the size of the largest draws each has had. So an UPLOAD buffer's contents at map() are
         // undefined, as a fresh one's are on any backend, and a caller writes all it unmaps.
         std::unique_ptr<uint8_t[]> shadow;
+        // Once markWritten() has been called, a buffer left mapped sends only the ranges marked since the last
+        // submission (flushMappedBuffers), not all of it.
+        bool marksWrites = false;
+        std::vector<RenderRange> markedWrites;
         std::shared_ptr<WebGPUReadback> readback;
         bool mapped = false;
 
@@ -209,7 +213,9 @@ namespace plume {
         void setName(const std::string &name) override;
         uint64_t getDeviceAddress() const override;
         bool isMapReady() override;
+        void markWritten(const RenderRange &range) override;
         void flush(uint64_t begin, uint64_t end);
+        void flushMarked();
         void requestReadback();
         void waitForReadback();
         void cancelReadback();

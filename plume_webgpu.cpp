@@ -507,6 +507,7 @@ namespace plume {
 
         auto &mappedBuffers = device->mappedBuffers;
         mappedBuffers.erase(std::remove(mappedBuffers.begin(), mappedBuffers.end(), this), mappedBuffers.end());
+        markedWrites.clear();
         if (writtenRange != nullptr) {
             flush(writtenRange->begin, writtenRange->end);
         }
@@ -515,6 +516,42 @@ namespace plume {
         }
 
         shadow.reset();
+    }
+
+    void WebGPUBuffer::markWritten(const RenderRange &range) {
+        const uint64_t begin = std::min(range.begin, size);
+        const uint64_t end = std::min(std::max(range.end, begin), size);
+        marksWrites = true;
+        if (end > begin) {
+            markedWrites.emplace_back(begin, end);
+        }
+    }
+
+    // The marked ranges, merged where they touch, each written once.
+    void WebGPUBuffer::flushMarked() {
+        std::sort(markedWrites.begin(), markedWrites.end(), [](const RenderRange &a, const RenderRange &b) { return a.begin < b.begin; });
+        uint64_t begin = 0, end = 0;
+        bool open = false;
+        for (const RenderRange &range : markedWrites) {
+            if (open && (range.begin <= end)) {
+                end = std::max(end, range.end);
+                continue;
+            }
+
+            if (open) {
+                flush(begin, end);
+            }
+
+            begin = range.begin;
+            end = range.end;
+            open = true;
+        }
+
+        if (open) {
+            flush(begin, end);
+        }
+
+        markedWrites.clear();
     }
 
     void WebGPUBuffer::flush(uint64_t begin, uint64_t end) {
@@ -3853,7 +3890,12 @@ namespace plume {
 
     void WebGPUDevice::flushMappedBuffers() {
         for (WebGPUBuffer *buffer : mappedBuffers) {
-            buffer->flush(0, buffer->size);
+            if (buffer->marksWrites) {
+                buffer->flushMarked();
+            }
+            else {
+                buffer->flush(0, buffer->size);
+            }
         }
     }
 

@@ -511,6 +511,43 @@ static void checkRootDescriptors(Context &ctx) {
     counterReadback->unmap();
 }
 
+// markWritten(): an upload buffer that stays mapped sends, at the next submission, only the ranges marked written
+// since the last. The buffer is filled and copied whole first; then one range is rewritten and marked, another is
+// scribbled on without being marked, and only the marked one may reach the GPU.
+static void checkMarkedWrites(Context &ctx) {
+    const uint32_t Size = 1024;
+    auto upload = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(Size));
+    auto target = ctx.device->createBuffer(RenderBufferDesc::DefaultBuffer(Size));
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size));
+    uint8_t *mapped = static_cast<uint8_t *>(upload->map());
+    for (uint32_t i = 0; i < Size; i++) {
+        mapped[i] = uint8_t(i);
+    }
+
+    upload->markWritten(RenderRange(0, Size));
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.execute();
+
+    memset(mapped + 256, 0xAA, 16);
+    upload->markWritten(RenderRange(256, 272));
+    memset(mapped + 512, 0x55, 16);  // not marked: must not be sent
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.commandList->copyBufferRegion(readback.get(), target.get(), Size);
+    ctx.execute();
+
+    const uint8_t *bytes = static_cast<const uint8_t *>(readback->map());
+    const bool marked = (bytes[256] == 0xAA) && (bytes[271] == 0xAA) && (bytes[272] == 16);
+    const bool unmarked = (bytes[512] == 0) && (bytes[527] == 15);
+    const bool rest = (bytes[0] == 0) && (bytes[255] == 255) && (bytes[1023] == 255);
+    char detail[160];
+    snprintf(detail, sizeof(detail), "marked %02X..%02X, unmarked %02X..%02X, ends %02X %02X", bytes[256], bytes[271], bytes[512], bytes[527], bytes[0], bytes[1023]);
+    check(marked && unmarked && rest, "a mapped upload buffer sends only the ranges marked written", detail);
+    readback->unmap();
+    upload->unmap();
+}
+
 // Kept, since unconfiguring the canvas when it goes would clear it.
 static std::unique_ptr<RenderSwapChain> swapChain;
 
@@ -576,6 +613,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkRectangleClears(ctx);
     checkReBlueFormats(ctx);
     checkRootDescriptors(ctx);
+    checkMarkedWrites(ctx);
     checkPresent(ctx);
     printf("plume WebGPU checks: %u of %u passed\n", passed, checked);
 }
