@@ -1624,8 +1624,12 @@ namespace plume {
                 pipelineLayout->waitingBuilds.emplace_back(builds);
             }
 
-            for (WGPUPipelineLayout layout : pipelineLayout->resolvedLayouts) {
-                build(layout, true);
+            // Only for the layout draws resolved to last, the likeliest next: a caller whose sets' layouts vary
+            // with what they hold (re:Blue's fetch slots, by texture format) resolves many, and building every
+            // pipeline for each one grows with their product, most of them never drawn with (or invalid, as a
+            // multisampled shader with a single-sampled layout). A draw with another layout builds it then.
+            if (!pipelineLayout->resolvedLayouts.empty()) {
+                build(pipelineLayout->resolvedLayouts.back(), true);
             }
         }
     }
