@@ -3,9 +3,14 @@
 // returns. Optional features plume can use are asked for when the adapter has them, and the adapter's own maximum for
 // the limits a renderer with big descriptor sets and buffers runs into first (WebGPU's defaults are far below what
 // desktop GPUs offer), and for the largest texture, which a renderer scaling its targets to the screen runs into (8192
-// by default, where D3D12 and most adapters allow 16384). Validation errors and a lost device are logged to the
-// console. The adapter's info (vendor, architecture) is kept as Module.plumeWebGPUAdapterInfo. At the end,
-// setBindGroup is made to work in Firefox with a heap past 2 GB.
+// by default, where D3D12 and most adapters allow 16384). The adapter's info (vendor, architecture) is kept as
+// Module.plumeWebGPUAdapterInfo. At the end, setBindGroup is made to work in Firefox with a heap past 2 GB.
+//
+// Errors no error scope caught (uncapturederror) are counted by kind in Module.plumeWebGPUErrors ({ validation,
+// outOfMemory, internal }, all devices together) and logged to the console, the first 50 only: a mistake made every
+// frame would otherwise log thousands a second. An out-of-memory error leaves the resource it was making invalid,
+// which draws as nothing (a black texture): Module.plumeWebGPUOutOfMemory(message), if the page has one, is called for
+// each, so the player can be told. A lost device is logged too.
 //
 // A device is lost to a driver update or reset, the browser's GPU process crashing or a laptop switching GPUs. Then a
 // new one is asked for the same way and put in the old one's place, emscripten_webgpu_get_device() returning it from
@@ -14,6 +19,31 @@
 // another would likely go the same way, nor one whose replacement couldn't be had: then the page's
 // Module.plumeWebGPUDeviceLostForGood(info), if it has one, tells the player (plumeReplaced never settles).
 (() => {
+  const errors = { validation: 0, outOfMemory: 0, internal: 0 };
+  Module['plumeWebGPUErrors'] = errors;
+  const maxLoggedErrors = 50;
+  let loggedErrors = 0;
+  const onUncapturedError = (event) => {
+    const error = event.error;
+    const kind = (typeof GPUOutOfMemoryError !== 'undefined' && error instanceof GPUOutOfMemoryError) ? 'outOfMemory'
+      : (typeof GPUValidationError !== 'undefined' && error instanceof GPUValidationError) ? 'validation' : 'internal';
+    errors[kind]++;
+    const message = String(error && error.message);
+    if (loggedErrors < maxLoggedErrors) {
+      loggedErrors++;
+      console.error('WebGPU ' + (kind === 'outOfMemory' ? 'out of memory' : kind + ' error') + ': ' + message +
+        (loggedErrors === maxLoggedErrors ? ' (further WebGPU errors are counted in Module.plumeWebGPUErrors, not logged)' : ''));
+    }
+
+    if ((kind === 'outOfMemory') && (typeof Module['plumeWebGPUOutOfMemory'] === 'function')) {
+      try {
+        Module['plumeWebGPUOutOfMemory'](message);
+      } catch (hookError) {
+        console.error('plumeWebGPUOutOfMemory threw: ' + hookError);
+      }
+    }
+  };
+
   const requestDevice = async () => {
     if (!navigator.gpu) {
       throw new Error('This browser has no WebGPU (navigator.gpu is missing; the page must be a secure context).');
@@ -39,7 +69,7 @@
 
     const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
     const madeAt = performance.now();
-    device.addEventListener('uncapturederror', (event) => console.error('WebGPU error: ' + event.error.message));
+    device.addEventListener('uncapturederror', onUncapturedError);
     device.plumeReplaced = device.lost.then(async (info) => {
       console.error('WebGPU device lost: ' + info.message);
       try {

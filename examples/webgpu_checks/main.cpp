@@ -14,6 +14,8 @@
 //   draw's first instance;
 // - a compute shader writing an rgba8unorm storage texture, which WebGPU only allows write-only;
 // - a multisampled shader not built in the background for a single-sampled layout, and drawn right with its own;
+// - errors no error scope caught, counted by kind, out-of-memory ones handed to the page, and the console log capped
+//   (plume_webgpu_device.js), with synthetic errors dispatched on the device;
 // - present() paced to animation frames, and the refresh rate it measures.
 // Each check prints a line, then "plume WebGPU checks: N of M passed", and the canvas ends green when all passed.
 // Its shaders are WGSL written by hand, so it needs no shader tools. Built with -pthread, the checks run on a thread
@@ -858,6 +860,52 @@ static void checkMultisampledBackgroundBuilds(Context &ctx) {
 static std::unique_ptr<RenderSwapChain> swapChain;
 
 // Presents 30 frames, each cleared to the summary color, and times them.
+// Synthetic uncaptured errors on the real device, on the page's main thread (which owns it), each kind once and then
+// enough validation errors to pass the log's cap; the page's side returns a bitmask of what went wrong (0: all right).
+static void checkUncapturedErrors() {
+    const int failed = MAIN_THREAD_EM_ASM_INT({
+        const device = Module['preinitializedWebGPUDevice'];
+        const errors = Module['plumeWebGPUErrors'];
+        if (!device || !errors || typeof GPUOutOfMemoryError === 'undefined' || typeof GPUUncapturedErrorEvent === 'undefined') {
+            return 1;
+        }
+
+        const before = { ...errors };
+        const seen = [];
+        const hookBefore = Module['plumeWebGPUOutOfMemory'];
+        Module['plumeWebGPUOutOfMemory'] = (message) => seen.push(message);
+        const logged = [];
+        const consoleError = console.error;
+        console.error = (...args) => logged.push(args.join(' '));
+        const fire = (error) => device.dispatchEvent(new GPUUncapturedErrorEvent('uncapturederror', { error }));
+        let bad = 0;
+        try {
+            fire(new GPUOutOfMemoryError('synthetic: a texture too big'));
+            fire(new GPUValidationError('synthetic: a bad binding'));
+            fire(new GPUInternalError('synthetic: internal'));
+            if ((errors.outOfMemory !== before.outOfMemory + 1) || (errors.validation !== before.validation + 1) || (errors.internal !== before.internal + 1)) bad |= 2;
+            if ((seen.length !== 1) || (seen[0] !== 'synthetic: a texture too big')) bad |= 4;
+            if (!logged.some((line) => line.startsWith('WebGPU out of memory: synthetic'))) bad |= 8;
+            for (let i = 0; i < 100; i++) fire(new GPUValidationError('synthetic: repeated'));
+            if (errors.validation !== before.validation + 101) bad |= 16;
+            if (logged.length > 50) bad |= 32;
+            Module['plumeWebGPUOutOfMemory'] = () => { throw new Error('a page hook that throws'); };
+            fire(new GPUOutOfMemoryError('synthetic: again'));
+            if (errors.outOfMemory !== before.outOfMemory + 2) bad |= 64;
+        } catch (e) {
+            bad |= 128;
+        } finally {
+            console.error = consoleError;
+            Module['plumeWebGPUOutOfMemory'] = hookBefore;
+        }
+        return bad;
+    });
+
+    char detail[96];
+    snprintf(detail, sizeof(detail), "failed checks mask %d (1: no device or no error classes)", failed);
+    check(failed == 0, "uncaught errors counted by kind, out of memory handed to the page, the log capped", failed ? detail : "");
+}
+
 static void checkPresent(Context &ctx) {
     swapChain = ctx.queue->createSwapChain(RenderSwapChainDesc("#canvas", RenderFormat::B8G8R8A8_UNORM, 2));
     swapChain->resize();
@@ -924,6 +972,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkRootDescriptors(ctx);
     checkMarkedWrites(ctx);
     checkMultisampledBackgroundBuilds(ctx);
+    checkUncapturedErrors();
     checkPresent(ctx);
     printf("plume WebGPU checks: %u of %u passed\n", passed, checked);
 }
