@@ -403,8 +403,13 @@ namespace plume {
         // with a strip pipeline built without the format (its primitive restart value).
         std::map<std::pair<WGPUPipelineLayout, WGPUIndexFormat>, WGPURenderPipeline> stripIndexedPipelines;
         std::shared_ptr<WebGPURenderPipelineBuilds> builds;
+        // The textures the shaders declare, by group and binding, and whether each is multisampled.
+        std::map<std::pair<uint32_t, uint32_t>, bool> shaderTextureSampling;
 
         WebGPUGraphicsPipeline(WebGPUDevice *device, const RenderGraphicsPipelineDesc &desc);
+        // Whether the shaders' textures match the layout's in being multisampled or not, where the layout says. WebGPU
+        // refuses a pipeline whose multisampled texture has a single-sampled binding, or the other way round.
+        bool fitsLayout(WGPUPipelineLayout layout) const;
         ~WebGPUGraphicsPipeline() override;
         bool isReady() override;
         WGPURenderPipeline get(WGPUPipelineLayout layout);
@@ -761,6 +766,12 @@ namespace plume {
         WGPUBuffer zeroVertexBuffer = nullptr;
         static const uint64_t ZeroVertexBufferSize = 4 * 1024 * 1024;
         std::unordered_map<std::string, WGPUBindGroupLayout> bindGroupLayouts;
+        // The texture bindings of each bind group layout made by getBindGroupLayout(), with whether each is
+        // multisampled, and the groups of each pipeline layout made by getPipelineLayout(): a pipeline built in the
+        // background for a layout no draw has drawn it with yet checks its shaders' textures against them
+        // (WebGPUGraphicsPipeline::fitsLayout()).
+        std::unordered_map<WGPUBindGroupLayout, std::map<uint32_t, bool>> bindGroupTextureSampling;
+        std::map<WGPUPipelineLayout, std::vector<WGPUBindGroupLayout>> pipelineLayoutGroups;
         std::unordered_map<std::string, std::pair<WGPUBindGroup, std::list<std::string>::iterator>> bindGroups;
         std::list<std::string> bindGroupUses;
         std::unordered_map<uint32_t, WGPUShaderStage> bindingStages;
@@ -829,4 +840,6 @@ namespace plume {
     };
 
     extern std::unique_ptr<RenderInterface> CreateWebGPUInterface();
+    // Pipelines built in the background that WebGPU refused so far (the checks in examples/webgpu_checks count them).
+    extern uint64_t WebGPUFailedBackgroundBuilds();
 };

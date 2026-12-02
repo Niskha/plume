@@ -975,9 +975,10 @@ namespace plume {
             }
         }
 
-        // A compute shader's binding types, which its pipeline predicts its layout from (WebGPUComputePipeline):
-        // `@group(g) @binding(b) var<...> name: type;` gives (g, b) its type, without spaces.
-        if (stage == WGPUShaderStage_Compute) {
+        // The shader's binding types: `@group(g) @binding(b) var<...> name: type;` gives (g, b) its type, without spaces.
+        // A compute pipeline predicts its layout from them (WebGPUComputePipeline), and a graphics pipeline checks
+        // which layouts it may be built for in the background (WebGPUGraphicsPipeline::fitsLayout()).
+        {
             for (size_t i = source.find("@group("); i != std::string::npos; i = source.find("@group(", i + 1)) {
                 const size_t end = source.find(';', i);
                 const size_t bindingAt = source.find("@binding(", i);
@@ -1658,6 +1659,18 @@ namespace plume {
             wgpuShaderModuleAddRef(pixelStage.module);
         }
 
+        for (const RenderShader *shader : { desc.vertexShader, desc.pixelShader }) {
+            if (shader == nullptr) {
+                continue;
+            }
+
+            for (const auto &it : static_cast<const WebGPUShader *>(shader)->bindingTypes) {
+                if (it.second.rfind("texture_", 0) == 0 && it.second.rfind("texture_storage", 0) != 0) {
+                    shaderTextureSampling[it.first] = it.second.find("multisampled") != std::string::npos;
+                }
+            }
+        }
+
         this->desc = desc;
         inputSlots.assign(desc.inputSlots, desc.inputSlots + desc.inputSlotsCount);
         inputElements.assign(desc.inputElements, desc.inputElements + desc.inputElementsCount);
@@ -1708,14 +1721,43 @@ namespace plume {
                 pipelineLayout->waitingBuilds.emplace_back(builds);
             }
 
-            // Only for the layout draws resolved to last, the likeliest next: a caller whose sets' layouts vary
-            // with what they hold (re:Blue's fetch slots, by texture format) resolves many, and building every
-            // pipeline for each one grows with their product, most of them never drawn with (or invalid, as a
-            // multisampled shader with a single-sampled layout). A draw with another layout builds it then.
-            if (!pipelineLayout->resolvedLayouts.empty()) {
-                build(pipelineLayout->resolvedLayouts.back(), true);
+            // Only for one layout draws resolved to, the likeliest next: the last one its shaders fit. A caller whose
+            // sets' layouts vary with what they hold (re:Blue's fetch slots, by texture format) resolves many, and
+            // building every pipeline for each one grows with their product, most of them never drawn with. One its
+            // shaders don't fit (a multisampled texture with a single-sampled binding) would only fail to build. A
+            // draw with another layout builds it then.
+            const auto &resolved = pipelineLayout->resolvedLayouts;
+            const auto fitting = std::find_if(resolved.rbegin(), resolved.rend(), [this](WGPUPipelineLayout layout) { return fitsLayout(layout); });
+            if (fitting != resolved.rend()) {
+                build(*fitting, true);
             }
         }
+    }
+
+    bool WebGPUGraphicsPipeline::fitsLayout(WGPUPipelineLayout layout) const {
+        const auto groups = device->pipelineLayoutGroups.find(layout);
+        if (groups == device->pipelineLayoutGroups.end()) {
+            return true;
+        }
+
+        for (const auto &it : shaderTextureSampling) {
+            const uint32_t group = it.first.first;
+            if (group >= groups->second.size()) {
+                continue;
+            }
+
+            const auto textures = device->bindGroupTextureSampling.find(groups->second[group]);
+            if (textures == device->bindGroupTextureSampling.end()) {
+                continue;
+            }
+
+            const auto texture = textures->second.find(it.first.second);
+            if ((texture != textures->second.end()) && (texture->second != it.second)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     WebGPUGraphicsPipeline::~WebGPUGraphicsPipeline() {
@@ -1729,6 +1771,13 @@ namespace plume {
         }
     }
 
+    // Pipelines built in the background that WebGPU refused, for the checks (examples/webgpu_checks).
+    static std::atomic<uint64_t> failedBackgroundBuilds{ 0 };
+
+    uint64_t WebGPUFailedBackgroundBuilds() {
+        return failedBackgroundBuilds.load(std::memory_order_relaxed);
+    }
+
     static void renderPipelineBuilt(WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline result, WGPUStringView message, void *userdata1, void *userdata2) {
         std::shared_ptr<WebGPURenderPipelineBuilds> *pointer = static_cast<std::shared_ptr<WebGPURenderPipelineBuilds> *>(userdata1);
         std::shared_ptr<WebGPURenderPipelineBuilds> builds = std::move(*pointer);
@@ -1737,6 +1786,7 @@ namespace plume {
         WGPUPipelineLayout layout = static_cast<WGPUPipelineLayout>(userdata2);
         builds->pending.erase(layout);
         if ((status != WGPUCreatePipelineAsyncStatus_Success) && (status != WGPUCreatePipelineAsyncStatus_CallbackCancelled)) {
+            failedBackgroundBuilds.fetch_add(1, std::memory_order_relaxed);
             fprintf(stderr, "plume WebGPU: a pipeline built in the background failed: %.*s\n", int(message.length), message.data);
         }
 
@@ -2861,9 +2911,10 @@ namespace plume {
                 if ((builds != nullptr) && (builds->pipeline != nullptr)) {
                     builds->waitingForLayout = false;
 
-                    // A pipeline that is ready at once and drawn with now is built in place by this draw (get()).
+                    // A pipeline that is ready at once and drawn with now is built in place by this draw (get()); one
+                    // whose shaders don't fit the layout would only fail, and is built when drawn.
                     const bool drawnNow = drawWith && (builds->pipeline == pipeline) && !builds->pipeline->desc.buildInBackground;
-                    if (!drawnNow) {
+                    if (!drawnNow && builds->pipeline->fitsLayout(pipelineLayout)) {
                         builds->pipeline->build(pipelineLayout, true);
                     }
                 }
@@ -3911,6 +3962,13 @@ namespace plume {
         layoutDesc.entries = entries.data();
         WGPUBindGroupLayout layout = wgpuDeviceCreateBindGroupLayout(device, &layoutDesc);
         bindGroupLayouts[key] = layout;
+        std::map<uint32_t, bool> &textures = bindGroupTextureSampling[layout];
+        for (const WGPUBindGroupLayoutEntry &entry : entries) {
+            if (entry.texture.sampleType != WGPUTextureSampleType_BindingNotUsed) {
+                textures[entry.binding] = entry.texture.multisampled;
+            }
+        }
+
         return layout;
     }
 
@@ -3953,6 +4011,7 @@ namespace plume {
         layoutDesc.bindGroupLayouts = layouts.data();
         WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(device, &layoutDesc);
         pipelineLayouts[layouts] = layout;
+        pipelineLayoutGroups[layout] = layouts;
         return layout;
     }
 

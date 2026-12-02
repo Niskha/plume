@@ -13,6 +13,7 @@
 // - push constants across the draws of a pass, the same block again bound once, and instance_index counting from the
 //   draw's first instance;
 // - a compute shader writing an rgba8unorm storage texture, which WebGPU only allows write-only;
+// - a multisampled shader not built in the background for a single-sampled layout, and drawn right with its own;
 // - present() paced to animation frames, and the refresh rate it measures.
 // Each check prints a line, then "plume WebGPU checks: N of M passed", and the canvas ends green when all passed.
 // Its shaders are WGSL written by hand, so it needs no shader tools. Built with -pthread, the checks run on a thread
@@ -36,6 +37,7 @@
 
 namespace plume {
     extern std::unique_ptr<RenderInterface> CreateWebGPUInterface();
+    extern uint64_t WebGPUFailedBackgroundBuilds();
 }
 
 using namespace plume;
@@ -141,6 +143,27 @@ struct Block { color: vec4f }
 @fragment fn fs() -> @location(0) vec4f {
     atomicAdd(&counter[0], 1u);
     return a.color + b.color;
+}
+)";
+
+// One texture in group 0, read single-sampled or multisampled: WebGPU refuses either shader with the other's layout.
+static const char SingleSampledReadShader[] = R"(
+@group(0) @binding(0) var source: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f {
+    return textureLoad(source, vec2u(0u, 0u), 0);
+}
+)";
+
+static const char MultisampledReadShader[] = R"(
+@group(0) @binding(0) var source: texture_multisampled_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return textureLoad(source, vec2u(position.xy), 0);
 }
 )";
 
@@ -724,6 +747,114 @@ static void checkMarkedWrites(Context &ctx) {
 }
 
 // Kept, since unconfiguring the canvas when it goes would clear it.
+// A pipeline built in the background before it is drawn is built for a layout draws with its pipeline layout resolved
+// to. After a draw with a single-sampled texture, a multisampled shader's pipeline must not be built for that layout
+// (WebGPU refuses it: re:Blue logged a dozen such failures in a stage), and a draw with a multisampled texture then
+// builds and draws it right.
+static void checkMultisampledBackgroundBuilds(Context &ctx) {
+    const uint32_t Size = 64; // a readback's rows are 256 bytes apart
+    const RenderFormat Format = RenderFormat::R8G8B8A8_UNORM;
+    if ((ctx.device->getSampleCountsSupported(Format) & RenderSampleCount::COUNT_4) == 0) {
+        check(true, "a multisampled shader built in the background only for a multisampled layout", "skipped: no 4x MSAA");
+        return;
+    }
+
+    const RenderDescriptorRange ranges[] = { RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 0, 1) };
+    const RenderDescriptorSetDesc setDesc(ranges, 1);
+    auto layout = ctx.device->createPipelineLayout(RenderPipelineLayoutDesc(nullptr, 0, &setDesc, 1));
+    auto pipelineFor = [&](const char *source, bool background) {
+        auto vertexShader = ctx.device->createShader(source, strlen(source), "vs", RenderShaderFormat::WGSL);
+        auto pixelShader = ctx.device->createShader(source, strlen(source), "fs", RenderShaderFormat::WGSL);
+        RenderGraphicsPipelineDesc pipelineDesc;
+        pipelineDesc.pipelineLayout = layout.get();
+        pipelineDesc.vertexShader = vertexShader.get();
+        pipelineDesc.pixelShader = pixelShader.get();
+        pipelineDesc.renderTargetFormat[0] = Format;
+        pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+        pipelineDesc.renderTargetCount = 1;
+        pipelineDesc.buildInBackground = background;
+        return ctx.device->createGraphicsPipeline(pipelineDesc);
+    };
+
+    auto target = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, Format));
+    const RenderTexture *targets[] = { target.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(targets, 1));
+    auto red = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, Format));
+    const RenderTexture *redTargets[] = { red.get() };
+    auto redFramebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(redTargets, 1));
+    RenderMultisampling multisampling;
+    multisampling.sampleCount = RenderSampleCount::COUNT_4;
+    auto green = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, Format, multisampling));
+    const RenderTexture *greenTargets[] = { green.get() };
+    auto greenFramebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(greenTargets, 1));
+    auto singleSet = ctx.device->createDescriptorSet(setDesc);
+    singleSet->setTexture(0, red.get(), RenderTextureLayout::SHADER_READ);
+    auto multiSet = ctx.device->createDescriptorSet(setDesc);
+    multiSet->setTexture(0, green.get(), RenderTextureLayout::SHADER_READ);
+    auto single = pipelineFor(SingleSampledReadShader, false);
+
+    // A draw with the single-sampled texture: the layout draws have resolved to.
+    ctx.commandList->begin();
+    ctx.commandList->setFramebuffer(redFramebuffer.get());
+    ctx.commandList->clearColor(0, RenderColor(1.0f, 0.0f, 0.0f, 1.0f));
+    ctx.commandList->setFramebuffer(greenFramebuffer.get());
+    ctx.commandList->clearColor(0, RenderColor(0.0f, 1.0f, 0.0f, 1.0f));
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(single.get());
+    ctx.commandList->setGraphicsDescriptorSet(singleSet.get(), 0);
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->drawInstanced(3, 1, 0, 0);
+    ctx.commandList->setFramebuffer(nullptr);
+    auto singleReadback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+    ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(singleReadback.get(), Format, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(target.get()));
+    ctx.execute();
+    const uint32_t singleCenter = static_cast<const uint32_t *>(singleReadback->map())[(Size / 2) * Size + Size / 2];
+    singleReadback->unmap();
+
+    // A multisampled pipeline created now, to build in the background: ready once whatever build it started is done.
+    const uint64_t failedBefore = WebGPUFailedBackgroundBuilds();
+    auto multi = pipelineFor(MultisampledReadShader, true);
+    auto waitUntilReady = [&]() {
+        for (uint32_t i = 0; (i < 200) && !multi->isReady(); i++) {
+#ifdef __EMSCRIPTEN_PTHREADS__
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#else
+            emscripten_sleep(10);
+#endif
+        }
+    };
+    waitUntilReady();
+
+    // A draw with the multisampled texture, twice: the first, with a layout the pipeline isn't built for yet, starts
+    // its build and draws nothing (a background pipeline is never built in line); the second draws.
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+    for (int pass = 0; pass < 2; pass++) {
+        ctx.commandList->begin();
+        ctx.commandList->setFramebuffer(framebuffer.get());
+        ctx.commandList->setGraphicsPipelineLayout(layout.get());
+        ctx.commandList->setPipeline(multi.get());
+        ctx.commandList->setGraphicsDescriptorSet(multiSet.get(), 0);
+        ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+        ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+        ctx.commandList->drawInstanced(3, 1, 0, 0);
+        ctx.commandList->setFramebuffer(nullptr);
+        ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(readback.get(), Format, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(target.get()));
+        ctx.execute();
+        waitUntilReady();
+    }
+
+    const uint64_t failed = WebGPUFailedBackgroundBuilds() - failedBefore;
+
+    const uint32_t center = static_cast<const uint32_t *>(readback->map())[(Size / 2) * Size + Size / 2];
+    readback->unmap();
+    const uint32_t Green = 0xFF00FF00;
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%llu background builds refused, single-sampled draw %08X, multisampled %08X", static_cast<unsigned long long>(failed), singleCenter, center);
+    check((failed == 0) && (singleCenter == 0xFF0000FF) && (center == Green), "a multisampled shader built in the background only for a multisampled layout", detail);
+}
+
 static std::unique_ptr<RenderSwapChain> swapChain;
 
 // Presents 30 frames, each cleared to the summary color, and times them.
@@ -792,6 +923,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkReBlueFormats(ctx);
     checkRootDescriptors(ctx);
     checkMarkedWrites(ctx);
+    checkMultisampledBackgroundBuilds(ctx);
     checkPresent(ctx);
     printf("plume WebGPU checks: %u of %u passed\n", passed, checked);
 }
