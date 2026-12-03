@@ -712,8 +712,9 @@ static void checkRootDescriptors(Context &ctx) {
 }
 
 // markWritten(): an upload buffer that stays mapped sends, at the next submission, only the ranges marked written
-// since the last. The buffer is filled and copied whole first; then one range is rewritten and marked, another is
-// scribbled on without being marked, and only the marked one may reach the GPU.
+// since the last (and the bytes between marked ranges close together: checkMarkedWritesMerged). The buffer is filled
+// and copied whole first; then one range is rewritten and marked, another is scribbled on without being marked, and
+// only the marked one may reach the GPU.
 static void checkMarkedWrites(Context &ctx) {
     const uint32_t Size = 1024;
     auto upload = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(Size));
@@ -744,6 +745,48 @@ static void checkMarkedWrites(Context &ctx) {
     char detail[160];
     snprintf(detail, sizeof(detail), "marked %02X..%02X, unmarked %02X..%02X, ends %02X %02X", bytes[256], bytes[271], bytes[512], bytes[527], bytes[0], bytes[1023]);
     check(marked && unmarked && rest, "a mapped upload buffer sends only the ranges marked written", detail);
+    readback->unmap();
+    upload->unmap();
+}
+
+// Marked ranges close together go as one write, with the bytes between them; ranges far apart don't carry what lies
+// between. Two ranges 240 bytes apart (a draw's constants, aligned) send the bytes between too: what the caller wrote
+// there on the backend itself, what the GPU already had through the device-thread proxy (which hands the backend only
+// the marked ranges). A third 20 KB further on (more than WebGPUBuffer::MarkedWriteMergeGap) leaves an unmarked
+// scribble before it where it was.
+static void checkMarkedWritesMerged(Context &ctx) {
+    const uint32_t Size = 64 * 1024;
+    auto upload = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(Size));
+    auto target = ctx.device->createBuffer(RenderBufferDesc::DefaultBuffer(Size));
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size));
+    uint8_t *mapped = static_cast<uint8_t *>(upload->map());
+    memset(mapped, 0x11, Size);
+    upload->markWritten(RenderRange(0, Size));
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.execute();
+
+    memset(mapped + 256, 0xAA, 16);
+    upload->markWritten(RenderRange(256, 272));
+    memset(mapped + 300, 0x55, 16);  // between two marked ranges 240 bytes apart
+    memset(mapped + 512, 0xBB, 16);
+    upload->markWritten(RenderRange(512, 528));
+    memset(mapped + 20000, 0x66, 16);  // over 16 KB from either: stays on the calling side
+    memset(mapped + 40000, 0xCC, 16);
+    upload->markWritten(RenderRange(40000, 40016));
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.commandList->copyBufferRegion(readback.get(), target.get(), Size);
+    ctx.execute();
+
+    const uint8_t *bytes = static_cast<const uint8_t *>(readback->map());
+    const bool marked = (bytes[256] == 0xAA) && (bytes[527] == 0xBB) && (bytes[40015] == 0xCC);
+    const bool between = (bytes[300] == bytes[315]) && ((bytes[300] == 0x55) || (bytes[300] == 0x11));
+    const bool far = (bytes[20000] == 0x11) && (bytes[20015] == 0x11);
+    const bool rest = (bytes[0] == 0x11) && (bytes[528] == 0x11) && (bytes[Size - 1] == 0x11);
+    char detail[160];
+    snprintf(detail, sizeof(detail), "marked %02X %02X %02X, between %02X, far %02X, rest %02X %02X", bytes[256], bytes[527], bytes[40015], bytes[300], bytes[20000], bytes[0], bytes[Size - 1]);
+    check(marked && between && far && rest, "marked ranges close together sent as one, far ones apart", detail);
     readback->unmap();
     upload->unmap();
 }
@@ -971,6 +1014,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkReBlueFormats(ctx);
     checkRootDescriptors(ctx);
     checkMarkedWrites(ctx);
+    checkMarkedWritesMerged(ctx);
     checkMultisampledBackgroundBuilds(ctx);
     checkUncapturedErrors();
     checkPresent(ctx);

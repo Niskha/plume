@@ -487,7 +487,8 @@ namespace plume {
             return nullptr;
         }
         else if (!mapped) {
-            shadow.reset(new uint8_t[size]);
+            // Zeroed, as the GPU's buffer starts: flushMarked() can send the bytes between two marked ranges.
+            shadow.reset(new uint8_t[size]());
             device->mappedBuffers.emplace_back(this);
         }
 
@@ -527,13 +528,17 @@ namespace plume {
         }
     }
 
-    // The marked ranges, merged where they touch, each written once.
+    // The marked ranges, merged where they touch or lie less than MarkedWriteMergeGap apart, each run written once. A
+    // renderer that marks each draw's constants writes hundreds of blocks a frame a few bytes apart (the alignment
+    // between them), and each writeBuffer of its own costs: about 10 microseconds in Firefox for an 8 KB block, 3.5 in
+    // Chrome, against nearly nothing for the bytes between. The bytes of a gap are the shadow's, which holds what the
+    // caller last wrote there or zeros, as a mapped buffer's memory on a native backend would show the GPU anyway.
     void WebGPUBuffer::flushMarked() {
         std::sort(markedWrites.begin(), markedWrites.end(), [](const RenderRange &a, const RenderRange &b) { return a.begin < b.begin; });
         uint64_t begin = 0, end = 0;
         bool open = false;
         for (const RenderRange &range : markedWrites) {
-            if (open && (range.begin <= end)) {
+            if (open && (range.begin <= end + MarkedWriteMergeGap)) {
                 end = std::max(end, range.end);
                 continue;
             }

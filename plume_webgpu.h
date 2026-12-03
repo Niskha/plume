@@ -199,9 +199,12 @@ namespace plume {
         // undefined, as a fresh one's are on any backend, and a caller writes all it unmaps.
         std::unique_ptr<uint8_t[]> shadow;
         // Once markWritten() has been called, a buffer left mapped sends only the ranges marked since the last
-        // submission (flushMappedBuffers), not all of it.
+        // submission (flushMappedBuffers), not all of it, and the bytes between ranges closer than
+        // MarkedWriteMergeGap.
         bool marksWrites = false;
         std::vector<RenderRange> markedWrites;
+        // Marked ranges closer than this are sent as one, with the bytes between them (flushMarked()).
+        static constexpr uint64_t MarkedWriteMergeGap = 16 * 1024;
         std::shared_ptr<WebGPUReadback> readback;
         bool mapped = false;
 
