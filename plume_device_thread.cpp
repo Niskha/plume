@@ -10,10 +10,13 @@
 #include "plume_device_thread.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
+#include <new>
 #include <deque>
 #include <mutex>
 #include <set>
@@ -261,6 +264,9 @@ namespace plume {
     struct DTBuffer;
     static std::mutex mappedUploadsMutex;
     static std::vector<DTBuffer *> mappedUploads;
+    // The buffers mapped at the backend's memory with ranges marked written (markWritten) since the last execution, each
+    // once; under mappedUploadsMutex. Each execution sends their ranges to the device thread before its lists.
+    static std::vector<DTBuffer *> markedBuffers;
 
     static void setUploadMapped(DTBuffer *buffer, bool mapped) {
         std::scoped_lock lock(mappedUploadsMutex);
@@ -287,6 +293,8 @@ namespace plume {
         // Ranges of uploadCopy marked written (markWritten) since the last execution, which then sends only those.
         bool marksWrites = false;
         std::vector<RenderRange> markedWrites;
+        // Ranges marked on a buffer mapped at the backend's memory, held for the next execution (markedBuffers).
+        std::vector<RenderRange> pendingMarks;
 
         DTBuffer(DeviceThread *thread, std::unique_ptr<RenderBuffer> inner, const RenderBufferDesc &desc) : thread(thread), inner(inner.release()), size(desc.size) {
             uploadHeap = (desc.heapType == RenderHeapType::UPLOAD) || (desc.heapType == RenderHeapType::GPU_UPLOAD);
@@ -300,6 +308,8 @@ namespace plume {
             if (uploadHeap) {
                 setUploadMapped(this, false);
             }
+
+            dropPendingMarks();
 
             if (mapState != nullptr) {
                 destroyAsync(thread, new DTMapRelease{ mapState });
@@ -386,16 +396,44 @@ namespace plume {
         }
 
         // An upload buffer kept mapped at memory of its own here (uploadCopy) keeps the ranges, for the next execution to
-        // send; one mapped at the backend's memory has the backend keep them, in order with what is queued.
+        // send with the bytes. One mapped at the backend's memory keeps them too, for the next execution to hand the
+        // backend before its lists: the backend reads them only when it submits (and drops them at unmap), so they reach
+        // it in time, as one job. Handed over one by one, each mark was a job for the device thread: re:Blue marks every
+        // draw's constants and vertices in its 16 MiB chunks, thousands a frame, and the jobs (each allocated, queued and
+        // run on the page's thread) took 3.4 of the 17.9 ms its render thread spent on a frame of Talta Village at night
+        // (2026-12-03). Ranges that touch, as one allocator's do one after another, are kept as one.
         void markWritten(const RenderRange &range) override {
+            std::scoped_lock lock(mappedUploadsMutex);
             if (uploadHeap && (uploadCopy != nullptr)) {
-                std::scoped_lock lock(mappedUploadsMutex);
                 marksWrites = true;
                 markedWrites.emplace_back(std::min(range.begin, size), std::min(std::max(range.end, range.begin), size));
                 return;
             }
 
-            thread->runAsync([buffer = inner, range]() { buffer->markWritten(range); });
+            if (thread->isCurrent()) {
+                inner->markWritten(range);
+                return;
+            }
+
+            if (pendingMarks.empty()) {
+                markedBuffers.emplace_back(this);
+            }
+            else if ((range.begin >= pendingMarks.back().begin) && (range.begin <= pendingMarks.back().end)) {
+                pendingMarks.back().end = std::max(pendingMarks.back().end, range.end);
+                return;
+            }
+
+            pendingMarks.emplace_back(range);
+        }
+
+        // The marks not handed to the device thread yet, forgotten: at unmap, which sends what it says was written and
+        // drops the backend's marks, and when the buffer goes.
+        void dropPendingMarks() {
+            std::scoped_lock lock(mappedUploadsMutex);
+            if (!pendingMarks.empty()) {
+                pendingMarks.clear();
+                markedBuffers.erase(std::remove(markedBuffers.begin(), markedBuffers.end(), this), markedBuffers.end());
+            }
         }
 
         bool isMapReady() override {
@@ -447,6 +485,7 @@ namespace plume {
                 thread->runAsync([state = mapState, subresource, ranged, range]() { state->unmap(subresource, ranged ? &range : nullptr); });
             }
             else {
+                dropPendingMarks();
                 thread->runAsync([=]() { buffer->unmap(subresource, ranged ? &range : nullptr); });
             }
         }
@@ -790,8 +829,88 @@ namespace plume {
 
     // DTCommandList
 
+    // A recorded command: a callable taking the backend's command list, kept inline when it fits in InlineBytes and
+    // on the heap otherwise. A std::function keeps 12 bytes inline on wasm32, so nearly every command was a heap block
+    // allocated as it was recorded and freed at the list's next begin(): with the allocator's lock, 15% of re:Blue's
+    // render thread in a frame of 2,800 draws (Talta Village at night, 2026-12-03). The recordings are kept and cleared
+    // (DTCommandList::begin), so their storage stays and recording a command allocates nothing.
+    class DTCommand {
+    public:
+        static constexpr size_t InlineBytes = 96;
+
+        template<typename F, typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, DTCommand>>>
+        DTCommand(F &&callable) {
+            using T = std::decay_t<F>;
+            if constexpr ((sizeof(T) <= InlineBytes) && (alignof(T) <= alignof(std::max_align_t)) && std::is_nothrow_move_constructible_v<T>) {
+                new (storage) T(std::forward<F>(callable));
+                ops = &inlineOps<T>;
+            }
+            else {
+                *reinterpret_cast<T **>(storage) = new T(std::forward<F>(callable));
+                ops = &heapOps<T>;
+            }
+        }
+
+        DTCommand(DTCommand &&other) noexcept : ops(other.ops) {
+            if (ops != nullptr) {
+                ops->move(storage, other.storage);
+                other.ops = nullptr;
+            }
+        }
+
+        DTCommand &operator=(DTCommand &&other) noexcept {
+            if (this != &other) {
+                reset();
+                ops = other.ops;
+                if (ops != nullptr) {
+                    ops->move(storage, other.storage);
+                    other.ops = nullptr;
+                }
+            }
+
+            return *this;
+        }
+
+        DTCommand(const DTCommand &) = delete;
+        DTCommand &operator=(const DTCommand &) = delete;
+        ~DTCommand() { reset(); }
+
+        void operator()(RenderCommandList *commandList) const { ops->invoke(storage, commandList); }
+
+    private:
+        struct Ops {
+            void (*invoke)(const void *storage, RenderCommandList *commandList);
+            void (*move)(void *to, void *from);  // leaves from destroyed
+            void (*destroy)(void *storage);
+        };
+
+        template<typename T>
+        static constexpr Ops inlineOps = {
+            [](const void *storage, RenderCommandList *commandList) { (*static_cast<const T *>(storage))(commandList); },
+            [](void *to, void *from) { new (to) T(std::move(*static_cast<T *>(from))); static_cast<T *>(from)->~T(); },
+            [](void *storage) { static_cast<T *>(storage)->~T(); },
+        };
+
+        template<typename T>
+        static constexpr Ops heapOps = {
+            [](const void *storage, RenderCommandList *commandList) { (**static_cast<T *const *>(storage))(commandList); },
+            [](void *to, void *from) { *static_cast<T **>(to) = *static_cast<T **>(from); },
+            [](void *storage) { delete *static_cast<T **>(storage); },
+        };
+
+        void reset() {
+            if (ops != nullptr) {
+                ops->destroy(storage);
+                ops = nullptr;
+            }
+        }
+
+        alignas(std::max_align_t) unsigned char storage[InlineBytes];
+        const Ops *ops = nullptr;
+    };
+
     struct DTCommandList : RenderCommandList {
-        typedef std::function<void(RenderCommandList *)> Command;
+        typedef DTCommand Command;
         typedef std::vector<Command> Recording;
 
         DeviceThread *thread = nullptr;
@@ -811,13 +930,14 @@ namespace plume {
             destroyAsync(thread, inner);
         }
 
-        void record(Command &&command) {
+        template<typename F>
+        void record(F &&command) {
             assert((recording != nullptr) && "The command list wasn't begun.");
             if (openSerial == 0) {
                 setCommandListOpen(openSerial, true);
             }
 
-            recording->emplace_back(std::move(command));
+            recording->emplace_back(std::forward<F>(command));
         }
 
         // A copy into a READBACK buffer, whose answers to isMapReady() count only once this list is executed.
@@ -969,18 +1089,47 @@ namespace plume {
             record([=](RenderCommandList *c) { c->setIndexBuffer(hasView ? &unwrapped : nullptr); });
         }
 
+        // Up to InlineViews views (a draw's vertex streams: re:Blue binds one or two) are kept in the command itself, which
+        // then fits DTCommand inline; more go in vectors.
+        static constexpr uint32_t InlineViews = 2;
+
         void setVertexBuffers(uint32_t startSlot, const RenderVertexBufferView *views, uint32_t viewCount, const RenderInputSlot *inputSlots) override {
-            std::vector<RenderVertexBufferView> unwrapped(views, views + ((views != nullptr) ? viewCount : 0));
+            // As before: no views, or none counted, is a null pointer, and so are no slots.
+            const bool hasViews = (views != nullptr) && (viewCount > 0);
+            const bool hasSlots = (inputSlots != nullptr) && (viewCount > 0);
+            if (viewCount <= InlineViews) {
+                std::array<RenderVertexBufferView, InlineViews> unwrapped{};
+                std::array<RenderInputSlot, InlineViews> slots{};
+                for (uint32_t i = 0; i < viewCount; i++) {
+                    if (hasViews) {
+                        unwrapped[i] = views[i];
+                        unwrapped[i].buffer = unwrap(unwrapped[i].buffer);
+                    }
+
+                    if (hasSlots) {
+                        slots[i] = inputSlots[i];
+                    }
+                }
+
+                record([startSlot, viewCount, hasViews, hasSlots, unwrapped, slots](RenderCommandList *c) {
+                    c->setVertexBuffers(startSlot, hasViews ? unwrapped.data() : nullptr, viewCount, hasSlots ? slots.data() : nullptr);
+                });
+                return;
+            }
+
+            std::vector<RenderVertexBufferView> unwrapped(views, views + (hasViews ? viewCount : 0));
             for (RenderVertexBufferView &view : unwrapped) {
                 view.buffer = unwrap(view.buffer);
             }
 
             std::vector<RenderInputSlot> slots;
-            if (inputSlots != nullptr) {
+            if (hasSlots) {
                 slots.assign(inputSlots, inputSlots + viewCount);
             }
 
-            record([=](RenderCommandList *c) { c->setVertexBuffers(startSlot, unwrapped.empty() ? nullptr : unwrapped.data(), viewCount, slots.empty() ? nullptr : slots.data()); });
+            record([startSlot, viewCount, unwrapped = std::move(unwrapped), slots = std::move(slots)](RenderCommandList *c) {
+                c->setVertexBuffers(startSlot, unwrapped.empty() ? nullptr : unwrapped.data(), viewCount, slots.empty() ? nullptr : slots.data());
+            });
         }
 
         void setViewports(const RenderViewport *viewports, uint32_t count) override {
@@ -1366,6 +1515,17 @@ namespace plume {
             // What the upload buffers left mapped hold now goes to the backend's before the lists, as at a submission.
             {
                 std::scoped_lock lock(mappedUploadsMutex);
+                for (DTBuffer *buffer : markedBuffers) {
+                    thread->runAsync([inner = buffer->inner, marks = std::move(buffer->pendingMarks)]() {
+                        for (const RenderRange &range : marks) {
+                            inner->markWritten(range);
+                        }
+                    });
+
+                    buffer->pendingMarks.clear();
+                }
+
+                markedBuffers.clear();
                 for (DTBuffer *buffer : mappedUploads) {
                     if (buffer->marksWrites) {
                         // Only the ranges written since the last execution, which the backend's buffer then sends too.

@@ -791,6 +791,63 @@ static void checkMarkedWritesMerged(Context &ctx) {
     upload->unmap();
 }
 
+// The same through the device-thread proxy for an upload buffer it leaves mapped at the backend's memory (16 MiB and
+// up, as re:Blue's constant chunks): the proxy holds the marks until the next execution and hands them over then, as
+// one job (plume_device_thread.cpp, DTBuffer::markWritten). Ranges that touch are merged; an unmarked scribble far
+// from any mark isn't sent; and a mark not sent yet when the buffer is unmapped is dropped, as the backend drops its
+// own at unmap, so only the range unmap() names goes.
+static void checkMarkedWritesLargeBuffer(Context &ctx) {
+    const uint32_t Size = 16 * 1024 * 1024;
+    auto upload = ctx.device->createBuffer(RenderBufferDesc::UploadBuffer(Size));
+    auto target = ctx.device->createBuffer(RenderBufferDesc::DefaultBuffer(Size));
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size));
+    uint8_t *mapped = static_cast<uint8_t *>(upload->map());
+    memset(mapped, 0x11, Size);
+    upload->markWritten(RenderRange(0, Size));
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.execute();
+    // The caller writes this buffer's backend memory itself, which the device thread sends when it replays an execution,
+    // and waitForCommandFence() waits only for the executions queued before the last wait (one frame in flight): a
+    // second wait, so the first execution's whole-buffer write is done before the scribble below.
+    ctx.queue->waitForCommandFence(ctx.fence.get());
+
+    memset(mapped + 256, 0xAA, 16);
+    upload->markWritten(RenderRange(256, 272));
+    memset(mapped + 272, 0xBB, 16);
+    upload->markWritten(RenderRange(272, 288));  // touches the last: kept as one
+    memset(mapped + 1048576, 0x55, 16);         // not marked, far from any mark: must not be sent
+    memset(mapped + 2097152, 0xCC, 16);
+    upload->markWritten(RenderRange(2097152, 2097168));
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.commandList->copyBufferRegion(readback.get(), target.get(), Size);
+    ctx.execute();
+
+    const uint8_t *bytes = static_cast<const uint8_t *>(readback->map());
+    const bool marked = (bytes[256] == 0xAA) && (bytes[271] == 0xAA) && (bytes[272] == 0xBB) && (bytes[287] == 0xBB) && (bytes[2097152] == 0xCC);
+    const bool unmarked = (bytes[1048576] == 0x11) && (bytes[1048591] == 0x11);
+    const bool rest = (bytes[0] == 0x11) && (bytes[288] == 0x11) && (bytes[Size - 1] == 0x11);
+    char detail[200];
+    snprintf(detail, sizeof(detail), "marked %02X %02X %02X, unmarked %02X, rest %02X %02X %02X", bytes[256], bytes[272], bytes[2097152], bytes[1048576], bytes[0], bytes[288], bytes[Size - 1]);
+    check(marked && unmarked && rest, "a large mapped upload buffer sends its marked ranges through the device thread", detail);
+    readback->unmap();
+
+    memset(mapped + 4096, 0xDD, 16);
+    upload->markWritten(RenderRange(4096, 4112));  // marked, then unmapped before an execution: dropped
+    memset(mapped + 8192, 0xEE, 16);
+    const RenderRange written(8192, 8208);
+    upload->unmap(0, &written);
+    ctx.commandList->begin();
+    ctx.commandList->copyBufferRegion(target.get(), upload.get(), Size);
+    ctx.commandList->copyBufferRegion(readback.get(), target.get(), Size);
+    ctx.execute();
+    bytes = static_cast<const uint8_t *>(readback->map());
+    snprintf(detail, sizeof(detail), "unmapped range %02X, mark dropped at unmap %02X", bytes[8192], bytes[4096]);
+    check((bytes[8192] == 0xEE) && (bytes[4096] == 0x11), "unmap sends the range it names, not marks left pending", detail);
+    readback->unmap();
+}
+
 // Kept, since unconfiguring the canvas when it goes would clear it.
 // A pipeline built in the background before it is drawn is built for a layout draws with its pipeline layout resolved
 // to. After a draw with a single-sampled texture, a multisampled shader's pipeline must not be built for that layout
@@ -1015,6 +1072,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkRootDescriptors(ctx);
     checkMarkedWrites(ctx);
     checkMarkedWritesMerged(ctx);
+    checkMarkedWritesLargeBuffer(ctx);
     checkMultisampledBackgroundBuilds(ctx);
     checkUncapturedErrors();
     checkPresent(ctx);
