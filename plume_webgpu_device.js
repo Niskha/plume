@@ -16,11 +16,31 @@
 // new one is asked for the same way and put in the old one's place, emscripten_webgpu_get_device() returning it from
 // then on, and the old one's plumeReplaced promise resolves: plume's device made on it says isLost(), and the
 // application makes everything again on a new one. A device lost within 10 s of being made isn't replaced, since
-// another would likely go the same way, nor one whose replacement couldn't be had: then the page's
+// another would likely go the same way, nor one whose replacement couldn't be had or didn't come within 15 s (Firefox
+// on Windows, its device lost to a full descriptor heap, never answered the request): then the page's
 // Module.plumeWebGPUDeviceLostForGood(info), if it has one, tells the player (plumeReplaced never settles).
+//
+// Bind groups made and their entries are counted in Module.plumeWebGPUStats ({ bindGroups, bindGroupEntries }, all
+// devices together): on D3D12 each entry holds a descriptor in a heap of fixed size until the browser collects the
+// group, so the rate is what tells whether a renderer can fill it.
 (() => {
   const errors = { validation: 0, outOfMemory: 0, internal: 0 };
   Module['plumeWebGPUErrors'] = errors;
+  const stats = { bindGroups: 0, bindGroupEntries: 0 };
+  Module['plumeWebGPUStats'] = stats;
+  const replacementTimeoutMs = 15000;
+  const countBindGroups = (device) => {
+    const createBindGroup = device.createBindGroup;
+    device.createBindGroup = function (descriptor) {
+      stats.bindGroups++;
+      stats.bindGroupEntries += (descriptor && descriptor.entries) ? descriptor.entries.length : 0;
+      return createBindGroup.call(this, descriptor);
+    };
+  };
+  const withinTime = (promise, ms, message) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then((value) => { clearTimeout(timer); resolve(value); }, (error) => { clearTimeout(timer); reject(error); });
+  });
   const maxLoggedErrors = 50;
   let loggedErrors = 0;
   const onUncapturedError = (event) => {
@@ -69,6 +89,7 @@
 
     const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
     const madeAt = performance.now();
+    countBindGroups(device);
     device.addEventListener('uncapturederror', onUncapturedError);
     device.plumeReplaced = device.lost.then(async (info) => {
       console.error('WebGPU device lost: ' + info.message);
@@ -77,7 +98,8 @@
           throw new Error('plume: the WebGPU device was lost ' + ((performance.now() - madeAt) / 1000).toFixed(1) + ' s after it was made, so it is not replaced');
         }
 
-        const replacement = await requestDevice();
+        const replacement = await withinTime(requestDevice(), replacementTimeoutMs,
+          'plume: no new WebGPU device within ' + (replacementTimeoutMs / 1000) + ' s of losing the last one');
         Module['preinitializedWebGPUDevice'] = replacement.device;
         Module['plumeWebGPUAdapterInfo'] = replacement.adapter.info;
         // emscripten_webgpu_get_device() imports the device once and keeps it; this has it import the new one.
