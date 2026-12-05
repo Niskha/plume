@@ -107,6 +107,20 @@ static const char StripShader[] = R"(
 }
 )";
 
+// Vertices with a position and a color from a vertex buffer.
+static const char VertexColorShader[] = R"(
+struct VOut {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+}
+@vertex fn vs(@location(0) p: vec2f, @location(1) c: vec4f) -> VOut {
+    return VOut(vec4f(p, 0.5, 1.0), c);
+}
+@fragment fn fs(@location(0) c: vec4f) -> @location(0) vec4f {
+    return c;
+}
+)";
+
 // Every fragment counted in a storage buffer one word long, as re:Blue's occlusion counter is.
 static const char WordCounterShader[] = R"(
 @group(0) @binding(0) var<storage, read_write> counter: array<atomic<u32>>;
@@ -427,6 +441,96 @@ static void checkIndexedTriangleStrip(Context &ctx) {
     char detail[96];
     snprintf(detail, sizeof(detail), "corners %08X %08X %08X %08X", corners[0], corners[1], corners[2], corners[3]);
     check((corners[0] == Green) && (corners[1] == Green) && (corners[2] == Green) && (corners[3] == Green), "an indexed draw with a triangle strip pipeline (16-bit indices)", detail);
+    readback->unmap();
+}
+
+// Draws from one vertex buffer and one index buffer at different offsets, as re:Blue draws from its rings: plume binds
+// each from where it starts to the buffer's end and draws a later view a whole number of vertices (or indices) on
+// through baseVertex (firstIndex) instead of binding again. Four quads, one per quarter of the target: the second
+// folded, the third folded with a base vertex of its own, the fourth at an offset that isn't a whole vertex on (so it is
+// bound again).
+static void checkVertexAndIndexOffsets(Context &ctx) {
+    const uint32_t Size = 64;
+    auto color = ctx.device->createTexture(RenderTextureDesc::ColorTarget(Size, Size, RenderFormat::R8G8B8A8_UNORM));
+    const RenderTexture *colorTargets[] = { color.get() };
+    auto framebuffer = ctx.device->createFramebuffer(RenderFramebufferDesc(colorTargets, 1));
+    auto layout = ctx.device->createPipelineLayout(RenderPipelineLayoutDesc(nullptr, 0, nullptr, 0));
+    auto vertexShader = ctx.device->createShader(VertexColorShader, strlen(VertexColorShader), "vs", RenderShaderFormat::WGSL);
+    auto pixelShader = ctx.device->createShader(VertexColorShader, strlen(VertexColorShader), "fs", RenderShaderFormat::WGSL);
+    const RenderInputSlot inputSlot(0, 12, RenderInputSlotClassification::PER_VERTEX_DATA);
+    const RenderInputElement inputElements[] = {
+        RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32_FLOAT, 0, 0),
+        RenderInputElement("COLOR", 0, 1, RenderFormat::R8G8B8A8_UNORM, 0, 8),
+    };
+    RenderGraphicsPipelineDesc pipelineDesc;
+    pipelineDesc.pipelineLayout = layout.get();
+    pipelineDesc.vertexShader = vertexShader.get();
+    pipelineDesc.pixelShader = pixelShader.get();
+    pipelineDesc.inputSlots = &inputSlot;
+    pipelineDesc.inputSlotsCount = 1;
+    pipelineDesc.inputElements = inputElements;
+    pipelineDesc.inputElementsCount = 2;
+    pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+    pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    pipelineDesc.renderTargetCount = 1;
+    auto pipeline = ctx.device->createGraphicsPipeline(pipelineDesc);
+
+    // The quads' vertices, 12 bytes each: three quads one after another, the fourth 4 bytes past a whole vertex.
+    struct Vertex { float x, y; uint8_t r, g, b, a; };
+    static_assert(sizeof(Vertex) == 12);
+    const uint32_t QuadOffsets[4] = { 0, 48, 96, 196 };
+    const float Left[4] = { -1.0f, 0.0f, -1.0f, 0.0f };
+    const float Bottom[4] = { 0.0f, 0.0f, -1.0f, -1.0f };
+    const uint8_t Colors[4][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 }, { 255, 255, 255, 255 } };
+    auto vertexBuffer = ctx.device->createBuffer(RenderBufferDesc::VertexBuffer(256, RenderHeapType::UPLOAD));
+    uint8_t *vertexBytes = static_cast<uint8_t *>(vertexBuffer->map());
+    memset(vertexBytes, 0, 256);
+    for (uint32_t q = 0; q < 4; q++) {
+        for (uint32_t v = 0; v < 4; v++) {
+            const Vertex vertex = { Left[q] + float(v & 1u), Bottom[q] + float(v >> 1u), Colors[q][0], Colors[q][1], Colors[q][2], Colors[q][3] };
+            memcpy(vertexBytes + QuadOffsets[q] + v * sizeof(Vertex), &vertex, sizeof(Vertex));
+        }
+    }
+    vertexBuffer->unmap();
+
+    const uint16_t quadIndices[6] = { 0, 1, 2, 2, 1, 3 };
+    auto indexBuffer = ctx.device->createBuffer(RenderBufferDesc::IndexBuffer(4 * sizeof(quadIndices), RenderHeapType::UPLOAD));
+    uint8_t *indexBytes = static_cast<uint8_t *>(indexBuffer->map());
+    for (uint32_t q = 0; q < 4; q++) {
+        memcpy(indexBytes + q * sizeof(quadIndices), quadIndices, sizeof(quadIndices));
+    }
+    indexBuffer->unmap();
+    auto readback = ctx.device->createBuffer(RenderBufferDesc::ReadbackBuffer(Size * Size * 4));
+
+    // (vertex view offset, base vertex) per quad: the third reads from the second's view, 4 vertices on.
+    const uint32_t ViewOffsets[4] = { 0, 48, 48, 196 };
+    const int32_t BaseVertices[4] = { 0, 0, 4, 0 };
+    ctx.commandList->begin();
+    ctx.commandList->setFramebuffer(framebuffer.get());
+    ctx.commandList->setGraphicsPipelineLayout(layout.get());
+    ctx.commandList->setPipeline(pipeline.get());
+    ctx.commandList->setViewports(RenderViewport(0.0f, 0.0f, float(Size), float(Size)));
+    ctx.commandList->setScissors(RenderRect(0, 0, Size, Size));
+    ctx.commandList->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+    for (uint32_t q = 0; q < 4; q++) {
+        const RenderVertexBufferView vertexView(RenderBufferReference(vertexBuffer.get(), ViewOffsets[q]), 48);
+        ctx.commandList->setVertexBuffers(0, &vertexView, 1, &inputSlot);
+        const RenderIndexBufferView indexView(RenderBufferReference(indexBuffer.get(), q * sizeof(quadIndices)), sizeof(quadIndices), RenderFormat::R16_UINT);
+        ctx.commandList->setIndexBuffer(&indexView);
+        ctx.commandList->drawIndexedInstanced(6, 1, 0, BaseVertices[q], 0);
+    }
+    ctx.commandList->setFramebuffer(nullptr);
+    ctx.commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(readback.get(), RenderFormat::R8G8B8A8_UNORM, Size, Size, 1, Size), RenderTextureCopyLocation::Subresource(color.get()));
+    ctx.execute();
+
+    const uint32_t *pixels = static_cast<const uint32_t *>(readback->map());
+    // Quarter centers, top left first: red, green, blue, white.
+    const uint32_t seen[4] = { pixels[16 * Size + 16], pixels[16 * Size + 48], pixels[48 * Size + 16], pixels[48 * Size + 48] };
+    const uint32_t want[4] = { 0xFF0000FF, 0xFF00FF00, 0xFFFF0000, 0xFFFFFFFF };
+    char detail[96];
+    snprintf(detail, sizeof(detail), "quarters %08X %08X %08X %08X", seen[0], seen[1], seen[2], seen[3]);
+    check((seen[0] == want[0]) && (seen[1] == want[1]) && (seen[2] == want[2]) && (seen[3] == want[3]),
+          "draws from one vertex and index buffer at different offsets, folded or bound again", detail);
     readback->unmap();
 }
 
@@ -1065,6 +1169,7 @@ static void runChecks(std::unique_ptr<RenderInterface> renderInterface) {
     checkPushConstantsAcrossDraws(ctx);
     checkDepthExportWithoutDepthTarget(ctx);
     checkIndexedTriangleStrip(ctx);
+    checkVertexAndIndexOffsets(ctx);
     checkWordStorageRootDescriptor(ctx);
     checkStorageTexture(ctx);
     checkRectangleClears(ctx);

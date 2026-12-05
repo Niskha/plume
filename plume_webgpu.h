@@ -607,6 +607,11 @@ namespace plume {
         struct PassState {
             WGPURenderPipeline pipeline = nullptr;
             WGPUBindGroup bindGroups[MaxDescriptorSets] = {};
+            // The dynamic offsets each group was bound at (MaxPassDynamicOffsets at most are kept; a group bound with
+            // more is never taken as already bound), so that the same group at the same offsets isn't bound again.
+            static constexpr uint32_t MaxPassDynamicOffsets = 16;
+            uint32_t bindGroupOffsets[MaxDescriptorSets][MaxPassDynamicOffsets] = {};
+            uint32_t bindGroupOffsetCounts[MaxDescriptorSets] = {};
             // Where in the ring the push constants bound to PushConstantsGroup are, and how many bytes of them.
             bool pushConstantsBound = false;
             uint32_t pushConstantsChunkIndex = 0;
@@ -614,13 +619,19 @@ namespace plume {
             uint32_t pushConstantsSize = 0;
             uint32_t stencilReference = 0;
             bool stencilReferenceSet = false;
-            // By WebGPU buffer, with the input slot each was bound from, and the pipeline whose slots those are.
+            // By WebGPU buffer, with the input slot each was bound from, and the pipeline whose slots those are. Each
+            // is bound from the view's offset to its buffer's end, and a later view of the same buffer at a whole number
+            // of vertices further on is drawn through baseVertex instead of a new binding (vertexShift); index buffers
+            // likewise through firstIndex (indexShift). A busy view drew about 2,000 fewer binding calls a frame, most
+            // of them the same ring buffer at the next offset, which each cost a trip into the browser's GPU client.
             RenderVertexBufferView vertexBuffers[MaxVertexBuffers] = {};
             uint32_t vertexBufferSlots[MaxVertexBuffers] = {};
             bool vertexBufferZero[MaxVertexBuffers] = {};
             const void *vertexBufferPipeline = nullptr;
+            int32_t vertexShift = 0;
             RenderIndexBufferView indexBuffer;
             bool indexBufferSet = false;
+            uint32_t indexShift = 0;
             RenderViewport viewport;
             bool viewportSet = false;
             RenderRect scissor;

@@ -2943,11 +2943,23 @@ namespace plume {
         auto setBindGroup = [&](uint32_t groupIndex, WGPUBindGroup bindGroup, uint32_t offsetCount, const uint32_t *offsets) {
             if (renderPass != nullptr) {
                 WGPUBindGroup &passGroup = pass.bindGroups[groupIndex];
-                if ((offsetCount == 0) && (passGroup == bindGroup)) {
+                uint32_t &passOffsetCount = pass.bindGroupOffsetCounts[groupIndex];
+                uint32_t *passOffsets = pass.bindGroupOffsets[groupIndex];
+                if ((passGroup == bindGroup) && (passOffsetCount == offsetCount) && ((offsetCount == 0) || (std::memcmp(passOffsets, offsets, offsetCount * sizeof(uint32_t)) == 0))) {
                     return;
                 }
 
                 wgpuRenderPassEncoderSetBindGroup(renderPass, groupIndex, bindGroup, offsetCount, offsets);
+                if (offsetCount <= PassState::MaxPassDynamicOffsets) {
+                    if (offsetCount > 0) {
+                        std::memcpy(passOffsets, offsets, offsetCount * sizeof(uint32_t));
+                    }
+
+                    passOffsetCount = offsetCount;
+                }
+                else {
+                    passOffsetCount = UINT32_MAX;
+                }
                 if (passGroup != nullptr) {
                     wgpuBindGroupRelease(passGroup);
                 }
@@ -3215,41 +3227,112 @@ namespace plume {
         // buffer numbers, so a new one rebinds them.
         if (renderStateDirty || (pass.vertexBufferPipeline != graphicsPipeline)) {
             const std::vector<uint32_t> &bufferSlots = graphicsPipeline->bufferSlots;
-            for (uint32_t i = 0; i < bufferSlots.size(); i++) {
+            const uint32_t bufferCount = uint32_t(bufferSlots.size());
+            // Each buffer's stride and step, from the pipeline's input slots.
+            uint32_t strides[MaxVertexBuffers] = {};
+            bool perInstance[MaxVertexBuffers] = {};
+            for (uint32_t i = 0; i < bufferCount; i++) {
+                for (const RenderInputSlot &inputSlot : graphicsPipeline->inputSlots) {
+                    if (inputSlot.index == bufferSlots[i]) {
+                        strides[i] = inputSlot.stride;
+                        perInstance[i] = (inputSlot.classification == RenderInputSlotClassification::PER_INSTANCE_DATA);
+                    }
+                }
+            }
+
+            // Whether every per-vertex view lies in the buffer its slot already has, a whole number of vertices on from
+            // where that was bound, the same number for all; per-instance views have to be where they were bound.
+            bool fold = true;
+            bool shiftKnown = false;
+            int64_t shift = 0;
+            for (uint32_t i = 0; (i < bufferCount) && fold; i++) {
                 const uint32_t slot = bufferSlots[i];
                 const RenderVertexBufferView &view = vertexBuffers[slot];
-                RenderVertexBufferView &passView = pass.vertexBuffers[i];
+                const RenderVertexBufferView &passView = pass.vertexBuffers[i];
                 const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(view.buffer.ref);
-                // No view, or one starting past its buffer's end (WebGPU rejects a binding that runs past it): zeros.
                 const bool zero = (buffer == nullptr) || (buffer->buffer == nullptr) || (view.buffer.offset >= buffer->size);
                 if (zero) {
-                    if (!pass.vertexBufferZero[i]) {
-                        wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, device->zeroVertexBuffer, 0, WebGPUDevice::ZeroVertexBufferSize);
-                        pass.vertexBufferZero[i] = true;
-                        passView = {};
-                    }
+                    fold = pass.vertexBufferZero[i];
+                    continue;
+                }
 
-                    pass.vertexBufferSlots[i] = slot;
+                if (pass.vertexBufferZero[i] || (pass.vertexBufferSlots[i] != slot) || (view.buffer.ref != passView.buffer.ref) || (view.buffer.offset < passView.buffer.offset)) {
+                    fold = false;
+                    continue;
                 }
-                else if (pass.vertexBufferZero[i] || (pass.vertexBufferSlots[i] != slot) || (view.buffer.ref != passView.buffer.ref) || (view.buffer.offset != passView.buffer.offset) || (view.size != passView.size)) {
-                    const uint64_t size = std::min<uint64_t>(view.size, buffer->size - view.buffer.offset);
-                    wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, buffer->buffer, view.buffer.offset, size);
-                    passView = view;
-                    pass.vertexBufferSlots[i] = slot;
-                    pass.vertexBufferZero[i] = false;
+
+                const uint64_t delta = view.buffer.offset - passView.buffer.offset;
+                if (perInstance[i] || (strides[i] == 0)) {
+                    fold = (delta == 0);
+                    continue;
                 }
+
+                if ((delta % strides[i]) != 0) {
+                    fold = false;
+                    continue;
+                }
+
+                const int64_t vertices = int64_t(delta / strides[i]);
+                if (!shiftKnown) {
+                    shift = vertices;
+                    shiftKnown = true;
+                }
+                else if (vertices != shift) {
+                    fold = false;
+                }
+            }
+
+            if (fold && (shift <= INT32_MAX)) {
+                pass.vertexShift = int32_t(shift);
+            }
+            else {
+                for (uint32_t i = 0; i < bufferCount; i++) {
+                    const uint32_t slot = bufferSlots[i];
+                    const RenderVertexBufferView &view = vertexBuffers[slot];
+                    RenderVertexBufferView &passView = pass.vertexBuffers[i];
+                    const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(view.buffer.ref);
+                    // No view, or one starting past its buffer's end (WebGPU rejects a binding that runs past it): zeros.
+                    const bool zero = (buffer == nullptr) || (buffer->buffer == nullptr) || (view.buffer.offset >= buffer->size);
+                    if (zero) {
+                        if (!pass.vertexBufferZero[i]) {
+                            wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, device->zeroVertexBuffer, 0, WebGPUDevice::ZeroVertexBufferSize);
+                            pass.vertexBufferZero[i] = true;
+                            passView = {};
+                        }
+
+                        pass.vertexBufferSlots[i] = slot;
+                    }
+                    else if (pass.vertexBufferZero[i] || (pass.vertexBufferSlots[i] != slot) || (view.buffer.ref != passView.buffer.ref) || (view.buffer.offset != passView.buffer.offset)) {
+                        // To the buffer's end, so that later views further on in it fold into this binding.
+                        wgpuRenderPassEncoderSetVertexBuffer(renderPass, i, buffer->buffer, view.buffer.offset, buffer->size - view.buffer.offset);
+                        passView = view;
+                        pass.vertexBufferSlots[i] = slot;
+                        pass.vertexBufferZero[i] = false;
+                    }
+                }
+
+                pass.vertexShift = 0;
             }
 
             pass.vertexBufferPipeline = graphicsPipeline;
 
+            // The index buffer likewise: the same buffer and format further on is drawn through firstIndex.
             const RenderIndexBufferView &passIndex = pass.indexBuffer;
-            if ((indexBuffer.buffer.ref != nullptr) && (!pass.indexBufferSet || (indexBuffer.buffer.ref != passIndex.buffer.ref) || (indexBuffer.buffer.offset != passIndex.buffer.offset) ||
-                (indexBuffer.size != passIndex.size) || (indexBuffer.format != passIndex.format)))
-            {
-                const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(indexBuffer.buffer.ref);
-                wgpuRenderPassEncoderSetIndexBuffer(renderPass, buffer->buffer, toIndexFormat(indexBuffer.format), indexBuffer.buffer.offset, indexBuffer.size);
-                pass.indexBuffer = indexBuffer;
-                pass.indexBufferSet = true;
+            if (indexBuffer.buffer.ref != nullptr) {
+                const uint64_t indexSize = (indexBuffer.format == RenderFormat::R16_UINT) ? 2 : 4;
+                const bool sameBuffer = pass.indexBufferSet && (indexBuffer.buffer.ref == passIndex.buffer.ref) && (indexBuffer.format == passIndex.format) &&
+                    (indexBuffer.buffer.offset >= passIndex.buffer.offset) && (((indexBuffer.buffer.offset - passIndex.buffer.offset) % indexSize) == 0) &&
+                    (((indexBuffer.buffer.offset - passIndex.buffer.offset) / indexSize) <= UINT32_MAX);
+                if (sameBuffer) {
+                    pass.indexShift = uint32_t((indexBuffer.buffer.offset - passIndex.buffer.offset) / indexSize);
+                }
+                else {
+                    const WebGPUBuffer *buffer = static_cast<const WebGPUBuffer *>(indexBuffer.buffer.ref);
+                    wgpuRenderPassEncoderSetIndexBuffer(renderPass, buffer->buffer, toIndexFormat(indexBuffer.format), indexBuffer.buffer.offset, buffer->size - indexBuffer.buffer.offset);
+                    pass.indexBuffer = indexBuffer;
+                    pass.indexBufferSet = true;
+                    pass.indexShift = 0;
+                }
             }
 
             const RenderViewport drawViewport = viewportSet ? viewport : RenderViewport(0.0f, 0.0f, float(framebuffer->width), float(framebuffer->height), 0.0f, 1.0f);
@@ -3303,13 +3386,13 @@ namespace plume {
 
     void WebGPUCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
         if (prepareDraw((vertexCountPerInstance == 0) || (instanceCount == 0), false)) {
-            wgpuRenderPassEncoderDraw(renderPass, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
+            wgpuRenderPassEncoderDraw(renderPass, vertexCountPerInstance, instanceCount, startVertexLocation + uint32_t(pass.vertexShift), startInstanceLocation);
         }
     }
 
     void WebGPUCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
         if (prepareDraw((indexCountPerInstance == 0) || (instanceCount == 0), true)) {
-            wgpuRenderPassEncoderDrawIndexed(renderPass, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
+            wgpuRenderPassEncoderDrawIndexed(renderPass, indexCountPerInstance, instanceCount, startIndexLocation + pass.indexShift, baseVertexLocation + pass.vertexShift, startInstanceLocation);
         }
     }
 
